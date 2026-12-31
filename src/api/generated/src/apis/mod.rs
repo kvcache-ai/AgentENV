@@ -1,8 +1,10 @@
 pub mod admin;
+pub mod api_keys;
 pub mod default;
 pub mod images;
 pub mod sandboxes;
 pub mod snapshots;
+pub mod teams;
 pub mod templates;
 pub mod volumes;
 

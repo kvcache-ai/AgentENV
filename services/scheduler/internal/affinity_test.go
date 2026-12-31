@@ -40,11 +40,21 @@ func TestScheduleWithLabelAffinity(t *testing.T) {
 			"draining": {"pool": "draining"},
 		},
 	)
-	for _, strategy := range []string{"round_robin", "random"} {
-		t.Run(strategy, func(t *testing.T) {
+	for _, mode := range []struct {
+		name     string
+		strategy string
+		strict   bool
+	}{
+		{"round_robin", "round_robin", false},
+		{"random", "random", false},
+		{"strict round_robin", "round_robin", true},
+		{"strict random", "random", true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
 			limit := uint32(1)
-			svc := NewService(nil, registry, NewStrategy(strategy), NewInMemoryBindingStore(defaultBindingTTL),
+			svc := NewService(nil, registry, NewStrategy(mode.strategy), NewInMemoryBindingStore(defaultBindingTTL),
 				WithAffinityLabelKeys([]string{"pool", "arch"}),
+				WithAffinityStrict(mode.strict),
 				WithNodeResourceLimit(&config.NodeResourceLimit{MaxSandboxCount: &limit}),
 			)
 			registerObservedNodeForTest(t, svc, "b", "b-instance")
@@ -53,17 +63,25 @@ func TestScheduleWithLabelAffinity(t *testing.T) {
 				metadata map[string]string
 				cold     bool
 				wantIDs  []string
+				fallback bool
 			}{
-				{"two keys", map[string]string{"pool": "gpu", "arch": "arm64", "job": "test"}, false, []string{"a"}},
-				{"cold create", map[string]string{"pool": "gpu"}, true, []string{"a"}},
-				{"empty value", map[string]string{"pool": ""}, false, []string{"c"}},
-				{"unknown group", map[string]string{"pool": "GPU"}, false, []string{"a", "c", "d"}},
-				{"no complete match", map[string]string{"pool": "", "arch": "arm64"}, false, []string{"a", "c", "d"}},
-				{"at capacity", map[string]string{"pool": "gpu", "arch": "amd64"}, false, []string{"a", "c", "d"}},
-				{"draining group", map[string]string{"pool": "draining"}, false, []string{"a", "c", "d"}},
+				{"two keys", map[string]string{"pool": "gpu", "arch": "arm64", "job": "test"}, false, []string{"a"}, false},
+				{"cold create", map[string]string{"pool": "gpu"}, true, []string{"a"}, false},
+				{"empty value", map[string]string{"pool": ""}, false, []string{"c"}, false},
+				{"unknown group", map[string]string{"pool": "GPU"}, false, []string{"a", "c", "d"}, true},
+				{"cold unknown group", map[string]string{"pool": "GPU"}, true, []string{"a", "c", "d"}, true},
+				{"no complete match", map[string]string{"pool": "", "arch": "arm64"}, false, []string{"a", "c", "d"}, true},
+				{"at capacity", map[string]string{"pool": "gpu", "arch": "amd64"}, false, []string{"a", "c", "d"}, true},
+				{"draining group", map[string]string{"pool": "draining"}, false, []string{"a", "c", "d"}, true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					resp, err := svc.Schedule(context.Background(), affinityScheduleRequest(tc.metadata, tc.cold))
+					if mode.strict && tc.fallback {
+						if resp != nil || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "no eligible nodes match label affinity" {
+							t.Fatalf("Schedule() = %v, %v; want label affinity Unavailable error", resp, err)
+						}
+						return
+					}
 					if err != nil || !slices.Contains(tc.wantIDs, resp.GetNode().GetNodeId()) {
 						t.Fatalf("Schedule() = %v, %v; want one of %v", resp, err, tc.wantIDs)
 					}
@@ -113,17 +131,71 @@ func TestAffinityRoundRobinGroupsAreIndependent(t *testing.T) {
 
 func TestAffinityWithoutMetadataUsesDefaultPlacement(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{{ID: "default"}}, defaultObservedReportTTL)
-	svc := NewService(nil, registry, NewStrategy("round_robin"), nil, WithAffinityLabelKeys([]string{"pool"}))
+	svc := NewService(nil, registry, NewStrategy("round_robin"), nil,
+		WithAffinityStrict(true),
+		WithAffinityLabelKeys([]string{"pool"}),
+	)
 	for _, req := range []*schedulerv1.ScheduleRequest{
 		{},
 		affinityScheduleRequest(nil, false),
 		affinityScheduleRequest(nil, true),
 		affinityScheduleRequest(map[string]string{"job": "ignored"}, false),
+		affinityScheduleRequest(map[string]string{"job": "ignored"}, true),
 	} {
 		resp, err := svc.Schedule(context.Background(), req)
 		if err != nil || resp.GetNode().GetNodeId() != "default" {
 			t.Fatalf("Schedule(%v) = %v, %v; want default node", req, resp, err)
 		}
+	}
+}
+
+func TestStrictAffinityWithoutKeysUsesDefaultPlacement(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{{ID: "default"}}, defaultObservedReportTTL)
+	svc := NewService(nil, registry, NewStrategy("round_robin"), nil,
+		WithAffinityLabelKeys(nil),
+		WithAffinityStrict(true),
+	)
+	resp, err := svc.Schedule(context.Background(), affinityScheduleRequest(map[string]string{"pool": "gpu"}, false))
+	if err != nil || resp.GetNode().GetNodeId() != "default" {
+		t.Fatalf("Schedule() = %v, %v; want default node", resp, err)
+	}
+}
+
+func TestStrictAffinitySandboxAgnosticUsesDefaultPlacement(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{{ID: "default"}}, defaultObservedReportTTL)
+	svc := NewService(nil, registry, NewStrategy("round_robin"), nil,
+		WithAffinityLabelKeys([]string{"pool"}),
+		WithAffinityStrict(true),
+	)
+	req := affinityScheduleRequest(map[string]string{"pool": "gpu"}, false)
+	req.SandboxAgnostic = true
+	resp, err := svc.Schedule(context.Background(), req)
+	if err != nil || resp.GetNode().GetNodeId() != "default" {
+		t.Fatalf("Schedule() = %v, %v; want default node", resp, err)
+	}
+}
+
+func TestStrictAffinityRespectsLeadershipRecovery(t *testing.T) {
+	registry := NewAtomicNodeRegistry(nil, defaultObservedReportTTL)
+	preferred := Node{ID: "preferred"}
+	fallback := Node{ID: "fallback"}
+	registry.SetWithLabels([]Node{preferred, fallback}, nil,
+		map[string]map[string]string{preferred.ID: {"pool": "gpu"}},
+	)
+	svc := NewService(nil, registry, NewStrategy("round_robin"), NewInMemoryBindingStore(defaultBindingTTL),
+		WithAffinityLabelKeys([]string{"pool"}),
+		WithAffinityStrict(true),
+		WithLeadership(acquiredLeadershipSnapshot(30*time.Second, time.Now(), preferred.ID)),
+	)
+	req := affinityScheduleRequest(map[string]string{"pool": "gpu"}, false)
+	resp, err := svc.Schedule(context.Background(), req)
+	if resp != nil || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "no eligible nodes match label affinity" {
+		t.Fatalf("Schedule() = %v, %v; want label affinity Unavailable error", resp, err)
+	}
+	registerObservedNodeForTest(t, svc, preferred.ID, "preferred-instance")
+	resp, err = svc.Schedule(context.Background(), req)
+	if err != nil || resp.GetNode().GetNodeId() != preferred.ID {
+		t.Fatalf("Schedule() after observation = %v, %v; want preferred node", resp, err)
 	}
 }
 

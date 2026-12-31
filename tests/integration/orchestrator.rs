@@ -6,6 +6,7 @@ use agentenv::orchestrator::{
     Orchestrator, ProxyLookupResult, SandboxLaunchSource, SandboxState, SandboxTimeoutAction,
 };
 use agentenv::sandbox::{FirecrackerSandboxFactory, SandboxNetworkPolicy};
+use agentenv::snapshot::mock::wait_for_startup_recording;
 use agentenv::snapshot::{SnapshotAlias, SnapshotPlacement, SnapshotSource, StartupCommand};
 
 use anyhow::Result;
@@ -49,14 +50,25 @@ fn host_file_persister(root: PathBuf) -> FileBackedSandboxPersister {
     FileBackedSandboxPersister::new(root, ConfigManager::global_config().virtualization_mode)
 }
 
-// Only this opt-in test needs two installed Firecracker versions. It reuses
-// the real pause/restart/resume lifecycle rather than constructing VM state.
 #[cfg(target_arch = "x86_64")]
 #[tokio::test]
-#[ignore = "requires isolated KVM host, AENV_TEST_V9_CONFIG and current v1000 runtime"]
+#[ignore = "requires isolated KVM host, AENV_TEST_V9_CONFIG and current v1001 runtime"]
 async fn orchestrator_v9_snapshot_upgrade() -> Result<()> {
+    check_snapshot_upgrade("AENV_TEST_V9_CONFIG", "v9.0.0").await
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated KVM host, AENV_TEST_V1000_CONFIG and current v1001 runtime"]
+async fn orchestrator_v1000_snapshot_upgrade() -> Result<()> {
+    check_snapshot_upgrade("AENV_TEST_V1000_CONFIG", "v1000.0.0").await
+}
+
+// Reuse the pause/restart/resume lifecycle with two installed Firecracker versions.
+#[cfg(target_arch = "x86_64")]
+async fn check_snapshot_upgrade(config_var: &str, source_version: &str) -> Result<()> {
     let _guard = ORCHESTRATOR_TEST_LOCK.lock().await;
-    let old_config = std::fs::canonicalize(std::env::var("AENV_TEST_V9_CONFIG")?)?;
+    let old_config = std::fs::canonicalize(std::env::var(config_var)?)?;
     let current = ConfigManager::new()?;
     let current_config = std::fs::canonicalize(current.config_path().expect("config path"))?;
     let old = ConfigManager::new_from_path(&old_config)?;
@@ -99,7 +111,7 @@ async fn orchestrator_v9_snapshot_upgrade() -> Result<()> {
                 &db.get(&key)?
                     .ok_or_else(|| anyhow::anyhow!("missing paused record"))?,
             )?;
-            assert_snapshot_format(&current_binary, &record["state"], "v9.0.0").await?;
+            assert_snapshot_format(&current_binary, &record["state"], source_version).await?;
             let missing = root.path().join("removed-old-runtime/firecracker");
             assert!(!missing.exists());
             let binary = record
@@ -190,6 +202,7 @@ async fn orchestrator_lifecycle() -> Result<()> {
             let stored = builder
                 .build_and_publish(
                     &snapshot_manager,
+                    agentenv::types::DEFAULT_TEAM_ID,
                     common::default_rootfs_template_build_spec()
                         .alias(alias)
                         .run("mkdir -p /workspace"),
@@ -205,6 +218,7 @@ async fn orchestrator_lifecycle() -> Result<()> {
             let case_id = Uuid::now_v7().to_string();
 
             let request = CreateSandboxRequest {
+                team_id: agentenv::types::DEFAULT_TEAM_ID,
                 source: SandboxLaunchSource::Snapshot(Box::new(runnable)),
                 extra_drives: Vec::new(),
                 extra_drives_in_snapshot: false,
@@ -287,15 +301,17 @@ async fn orchestrator_lifecycle() -> Result<()> {
 
             if !upgrade {
                 for _ in 0..3 {
-                    drop(
+                    wait_for_startup_recording(
                         orchestrator
                             .capture_snapshot(
                                 sandbox_id,
                                 agentenv::snapshot::SnapshotId::generate(),
                                 SnapshotPlacement::Distributed,
                             )
-                            .await?,
-                    );
+                            .await?
+                            .captured_snapshot,
+                    )
+                    .await?;
                     orchestrator.pause_sandbox(sandbox_id).await?;
                     orchestrator
                         .resume_sandbox(sandbox_id, NewTimeout::UseExisting)
@@ -403,7 +419,7 @@ async fn orchestrator_lifecycle() -> Result<()> {
                 state["common"]["firecracker_binary"],
                 serde_json::to_value(&binary)?
             );
-            assert_snapshot_format(&binary, &state, "v1000.0.0").await?;
+            assert_snapshot_format(&binary, &state, "v1001.0.0").await?;
         }
         restarted.delete_sandbox(sandbox_id).await?;
         let deleted = restarted.get_sandbox(&sandbox_id).await?;
@@ -455,6 +471,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
         let stored = builder
             .build_and_publish(
                 &snapshot_manager,
+                agentenv::types::DEFAULT_TEAM_ID,
                 common::default_rootfs_template_build_spec()
                     .alias(base_alias)
                     .run("mkdir -p /workspace && echo captured-base > /workspace/base.txt")
@@ -469,6 +486,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
         let orchestrator = Orchestrator::with_in_memory_store().await;
         let created = orchestrator
             .create_sandbox(CreateSandboxRequest {
+                team_id: agentenv::types::DEFAULT_TEAM_ID,
                 source: SandboxLaunchSource::Snapshot(Box::new(runnable)),
                 extra_drives: Vec::new(),
                 extra_drives_in_snapshot: false,
@@ -527,6 +545,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
         let sandbox_id_str = sandbox_id.to_string();
         let published = snapshot_manager
             .publish_snapshot(
+                agentenv::types::DEFAULT_TEAM_ID,
                 capture.captured_snapshot,
                 agentenv::snapshot::SnapshotPlacement::Distributed,
                 Some(SnapshotAlias::parse(&published_alias)?),
@@ -547,7 +566,10 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
             )
             .await?;
         let record = snapshot_manager
-            .get(published.id.to_string())
+            .get(
+                agentenv::types::Scope::DEFAULT_TEAM,
+                published.id.to_string(),
+            )
             .await?
             .expect("published snapshot record should exist");
         assert!(matches!(
@@ -587,6 +609,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
         let captured_runnable = snapshot_manager.resolve_runnable(published).await?;
         let relaunched = orchestrator
             .create_sandbox(CreateSandboxRequest {
+                team_id: agentenv::types::DEFAULT_TEAM_ID,
                 source: SandboxLaunchSource::Snapshot(Box::new(captured_runnable)),
                 extra_drives: Vec::new(),
                 extra_drives_in_snapshot: false,

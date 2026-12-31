@@ -10,7 +10,7 @@
 use crate::backend::local::LocalFile;
 use crate::backend::tar::{is_tar_file, new_tar_file};
 use crate::compression::zfile::{is_zfile, zfile_open_ro, ZFileRO};
-use crate::lsmt::file::{load_readonly_layers_metadata, open_files_ro, ReadOnlyLayerMetadata};
+use crate::lsmt::file::{load_native_layer_metadata, open_files_ro, NativeLayerMetadata};
 use crate::lsmt::index::{LogIndex, Segment};
 use crate::virtual_file::VirtualFile;
 use anyhow::{ensure, Context, Result};
@@ -135,7 +135,7 @@ enum LayerLayout {
 struct OpenedLayer {
     lsmt_file: Arc<dyn VirtualFile>,
     layout: LayerLayout,
-    metadata: ReadOnlyLayerMetadata,
+    metadata: NativeLayerMetadata,
 }
 
 async fn open_layer(source: &FinalLayerSource) -> Result<OpenedLayer> {
@@ -161,11 +161,7 @@ async fn open_layer(source: &FinalLayerSource) -> Result<OpenedLayer> {
     } else {
         (unwrapped.clone(), LayerLayout::Raw { tar_base })
     };
-    let metadata = load_readonly_layers_metadata(std::slice::from_ref(&lsmt_file))
-        .await?
-        .into_iter()
-        .next()
-        .context("layer metadata missing")?;
+    let metadata = load_native_layer_metadata(&lsmt_file).await?;
     Ok(OpenedLayer {
         lsmt_file,
         layout,

@@ -16,10 +16,12 @@ use firecracker_client::models::{
     SnapshotCreateParams, SnapshotLoadParams, Vm,
 };
 use hyper::Method;
+use nix::sys::resource::{getrlimit, Resource};
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use serde_json::value::RawValue;
 use tokio::process::{Child, Command};
+use tokio::sync::OnceCell;
 use tokio::time::{self, Duration, Instant};
 use tracing::{debug, trace, warn};
 
@@ -31,6 +33,10 @@ use crate::sandbox::GuestMetadata;
 /// injected via the extra MMDS metadata pass-through.
 const MMDS_SIZE_LIMIT: usize = 1_048_576;
 const HTTP_API_MAX_PAYLOAD_SIZE: usize = MMDS_SIZE_LIMIT;
+
+// Firecracker preallocates its FD table up to the soft limit. Match the jailer default.
+const FIRECRACKER_RLIMIT_NOFILE: libc::rlim_t = 2048;
+static PRLIMIT_BINARY: OnceCell<PathBuf> = OnceCell::const_new();
 
 /// Outcome of `PUT /vm/dirty-memory-ranges/clear`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,11 +123,19 @@ impl FirecrackerInstance {
         }
 
         let firecracker_binary = fs::canonicalize(firecracker_binary)
-            .unwrap_or_else(|_| firecracker_binary.to_path_buf());
+            .with_context(|| format!("resolve Firecracker {}", firecracker_binary.display()))?;
+        let prlimit = PRLIMIT_BINARY
+            .get_or_try_init(|| async { which::which("prlimit") })
+            .await
+            .context("locate prlimit (util-linux)")?;
+        let (_, hard_limit) =
+            getrlimit(Resource::RLIMIT_NOFILE).context("read RLIMIT_NOFILE for Firecracker")?;
+        let nofile_limit = hard_limit.min(FIRECRACKER_RLIMIT_NOFILE);
         trace!(
             binary = %firecracker_binary.display(),
             socket_path = %self.socket_path.display(),
             netns = ?netns,
+            nofile_limit,
             "spawning firecracker process"
         );
 
@@ -136,10 +150,15 @@ impl FirecrackerInstance {
             })
             .transpose()?;
 
-        let mut cmd = Command::new(&firecracker_binary);
+        // prlimit changes only the child and execs Firecracker in place. A pre_exec
+        // hook would force Rust to fall back from posix_spawn to fork.
+        let mut cmd = Command::new(prlimit);
         cmd.process_group(0);
 
-        cmd.arg("--api-sock")
+        cmd.arg(format!("--nofile={nofile_limit}:{nofile_limit}"))
+            .arg("--")
+            .arg(&firecracker_binary)
+            .arg("--api-sock")
             .arg(&self.socket_path)
             .arg("--mmds-size-limit")
             .arg(MMDS_SIZE_LIMIT.to_string())
@@ -169,7 +188,7 @@ impl FirecrackerInstance {
             Ok(())
         })
         .await
-        .context("failed to spawn firecracker")?;
+        .context("failed to spawn firecracker via prlimit")?;
         trace!("firecracker process spawned");
 
         // Set oom_score_adj to maximum (1000) so the firecracker process is
@@ -440,10 +459,9 @@ impl FirecrackerInstance {
         let path = format!("/network-interfaces/{}", iface_id);
         let iface = NetworkInterface {
             guest_mac,
-            host_dev_name: host_dev_name.clone(),
-            iface_id: iface_id.to_string(),
             rx_rate_limiter,
             tx_rate_limiter,
+            ..NetworkInterface::new(host_dev_name, iface_id.to_string())
         };
         self.client
             .request_no_content(Method::PUT, &path, Some(&iface))
@@ -478,19 +496,14 @@ impl FirecrackerInstance {
             .context("Failed to set MMDS data")
     }
 
-    /// Configures the virtio-balloon device with free page reporting enabled.
-    ///
-    /// Pre-boot only. Sets `amount_mib = 0` (no target inflation) and
-    /// `deflate_on_oom = true` as a safety net. The primary purpose is to
-    /// enable free page reporting so the guest kernel can return unused pages
-    /// to the host via `MADV_DONTNEED`, reducing host memory pressure.
-    pub async fn set_balloon(&self) -> Result<()> {
+    /// Configure the balloon before boot. Keep OOM deflation in both modes.
+    pub async fn set_balloon(&self, free_page_reporting: bool) -> Result<()> {
         let balloon = Balloon {
             amount_mib: 0,
             deflate_on_oom: true,
             stats_polling_interval_s: None,
             free_page_hinting: None,
-            free_page_reporting: Some(true),
+            free_page_reporting: Some(free_page_reporting),
         };
         self.client
             .request_no_content(Method::PUT, "/balloon", Some(&balloon))

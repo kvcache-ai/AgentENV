@@ -611,6 +611,7 @@ mod tests {
             sandbox_id: "test-sandbox".into(),
             envd_access_token: None,
             traffic_access_token: None,
+            guest_os: None,
         };
         let guest = Guest {
             client: &client,

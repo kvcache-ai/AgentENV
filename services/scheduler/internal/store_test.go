@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -65,167 +66,160 @@ func TestBindingStoreMovesBindingBetweenNodes(t *testing.T) {
 }
 
 func TestArtifactStoreRecordsForgetsAndRemovesNode(t *testing.T) {
-	store := NewInMemoryArtifactStore(10, 0)
+	store := NewInMemoryArtifactStore(10)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-a", "node-b")
 	store.Record("cluster-1", "other", "artifact-a", "node-c")
 
-	nodes := store.Lookup("cluster-1", "backend", "artifact-a")
+	nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-a")
 	if len(nodes) != 2 {
 		t.Fatalf("expected 2 iroh providers, got %v", nodes)
 	}
 
 	store.Forget("cluster-1", "backend", "artifact-a", "node-a")
-	nodes = store.Lookup("cluster-1", "backend", "artifact-a")
+	nodes = lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-a")
 	if len(nodes) != 1 || nodes[0] != "node-b" {
 		t.Fatalf("expected only node-b after forget, got %v", nodes)
 	}
 
 	store.ForgetNode("node-b")
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-a"); len(nodes) != 0 {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-a"); len(nodes) != 0 {
 		t.Fatalf("expected node removal to clear artifact, got %v", nodes)
 	}
-	if nodes := store.Lookup("cluster-1", "other", "artifact-a"); len(nodes) != 1 || nodes[0] != "node-c" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "other", "artifact-a"); len(nodes) != 1 || nodes[0] != "node-c" {
 		t.Fatalf("expected other backend provider to remain, got %v", nodes)
 	}
 }
 
 func TestArtifactStoreCapacityCountsArtifactKeys(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-a", "node-b")
 	store.Record("cluster-1", "backend", "artifact-b", "node-c")
 
-	nodes := store.Lookup("cluster-1", "backend", "artifact-a")
+	nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-a")
 	if len(nodes) != 2 {
 		t.Fatalf("expected artifact-a providers to share one capacity entry, got %v", nodes)
 	}
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-c" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-c" {
 		t.Fatalf("expected artifact-b to remain, got %v", nodes)
 	}
 }
 
 func TestArtifactStoreEvictsLeastRecentlyUsedArtifactKey(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-a", "node-b")
 	store.Record("cluster-1", "backend", "artifact-b", "node-c")
 	store.Record("cluster-1", "backend", "artifact-c", "node-d")
 
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-a"); len(nodes) != 0 {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-a"); len(nodes) != 0 {
 		t.Fatalf("expected artifact-a to be evicted with all providers, got %v", nodes)
 	}
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-c" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-c" {
 		t.Fatalf("expected artifact-b to remain, got %v", nodes)
 	}
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-c"); len(nodes) != 1 || nodes[0] != "node-d" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-c"); len(nodes) != 1 || nodes[0] != "node-d" {
 		t.Fatalf("expected artifact-c to remain, got %v", nodes)
 	}
 
 	store.ForgetNode("node-a")
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-c" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-c" {
 		t.Fatalf("expected evicted node reverse index to be cleaned, got %v", nodes)
 	}
 }
 
 func TestArtifactStoreLookupRefreshesLRU(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-b", "node-b")
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-a"); len(nodes) != 1 || nodes[0] != "node-a" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-a"); len(nodes) != 1 || nodes[0] != "node-a" {
 		t.Fatalf("expected artifact-a before eviction, got %v", nodes)
 	}
 	store.Record("cluster-1", "backend", "artifact-c", "node-c")
 
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-a"); len(nodes) != 1 || nodes[0] != "node-a" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-a"); len(nodes) != 1 || nodes[0] != "node-a" {
 		t.Fatalf("expected lookup to refresh artifact-a, got %v", nodes)
 	}
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-b"); len(nodes) != 0 {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-b"); len(nodes) != 0 {
 		t.Fatalf("expected artifact-b to be evicted, got %v", nodes)
 	}
 }
 
 func TestArtifactStoreRecordRefreshesLRU(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-b", "node-b")
 	store.Record("cluster-1", "backend", "artifact-a", "node-c")
 	store.Record("cluster-1", "backend", "artifact-c", "node-d")
 
-	nodes := store.Lookup("cluster-1", "backend", "artifact-a")
+	nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-a")
 	if len(nodes) != 2 {
 		t.Fatalf("expected record to refresh artifact-a, got %v", nodes)
 	}
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-b"); len(nodes) != 0 {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-b"); len(nodes) != 0 {
 		t.Fatalf("expected artifact-b to be evicted, got %v", nodes)
 	}
 }
 
 func TestArtifactStoreForgetRemovesKeysFromLRU(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-b", "node-b")
 	store.Forget("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-c", "node-c")
 
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-b" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-b" {
 		t.Fatalf("expected artifact-b to remain after forgetting artifact-a, got %v", nodes)
 	}
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-c"); len(nodes) != 1 || nodes[0] != "node-c" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-c"); len(nodes) != 1 || nodes[0] != "node-c" {
 		t.Fatalf("expected artifact-c to remain, got %v", nodes)
 	}
 }
 
 func TestArtifactStoreForgetNodeRemovesKeysFromLRU(t *testing.T) {
-	store := NewInMemoryArtifactStore(2, 0)
+	store := NewInMemoryArtifactStore(2)
 
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-b", "node-b")
 	store.ForgetNode("node-a")
 	store.Record("cluster-1", "backend", "artifact-c", "node-c")
 
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-b" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-b"); len(nodes) != 1 || nodes[0] != "node-b" {
 		t.Fatalf("expected artifact-b to remain after forgetting node-a, got %v", nodes)
 	}
-	if nodes := store.Lookup("cluster-1", "backend", "artifact-c"); len(nodes) != 1 || nodes[0] != "node-c" {
+	if nodes := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-c"); len(nodes) != 1 || nodes[0] != "node-c" {
 		t.Fatalf("expected artifact-c to remain, got %v", nodes)
 	}
 }
 
-func TestArtifactStoreLookupLimitsReturnedNodes(t *testing.T) {
-	store := NewInMemoryArtifactStore(10, 2)
-
+func TestArtifactStoreLookupCanStopEarly(t *testing.T) {
+	store := NewInMemoryArtifactStore(10)
 	store.Record("cluster-1", "backend", "artifact-a", "node-a")
 	store.Record("cluster-1", "backend", "artifact-a", "node-b")
 	store.Record("cluster-1", "backend", "artifact-a", "node-c")
 
 	nodes := store.Lookup("cluster-1", "backend", "artifact-a")
-	if len(nodes) != 2 {
-		t.Fatalf("expected lookup to return 2 nodes, got %v", nodes)
+	var first string
+	for id := range nodes {
+		first = id
+		break
 	}
-	for _, nodeID := range nodes {
-		if nodeID != "node-a" && nodeID != "node-b" && nodeID != "node-c" {
-			t.Fatalf("lookup returned unexpected node %q", nodeID)
-		}
+	if first == "" {
+		t.Fatal("expected at least one provider")
+	}
+	store.Forget("cluster-1", "backend", "artifact-a", first)
+	if got := lookupArtifactNodesForTest(store, "cluster-1", "backend", "artifact-a"); len(got) != 2 || slices.Contains(got, first) {
+		t.Fatalf("expected both remaining providers, got %v", got)
 	}
 }
 
-func TestArtifactStoreLookupReturnsAllNodesWhenLimitIsNonPositive(t *testing.T) {
-	for _, limit := range []int{0, -1} {
-		store := NewInMemoryArtifactStore(10, limit)
-
-		store.Record("cluster-1", "backend", "artifact-a", "node-a")
-		store.Record("cluster-1", "backend", "artifact-a", "node-b")
-		store.Record("cluster-1", "backend", "artifact-a", "node-c")
-
-		if nodes := store.Lookup("cluster-1", "backend", "artifact-a"); len(nodes) != 3 {
-			t.Fatalf("expected limit %d to return all nodes, got %v", limit, nodes)
-		}
-	}
+func lookupArtifactNodesForTest(store *InMemoryArtifactStore, clusterID, backend, key string) []string {
+	return slices.Collect(store.Lookup(clusterID, backend, key))
 }

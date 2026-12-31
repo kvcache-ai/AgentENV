@@ -43,11 +43,46 @@ Firecracker VM binary and boot configuration.
 | `binary_path` | string | derived from manifest/config version | Explicit path to a local `firecracker` binary. Setup skips the Firecracker download and requires this to be a readable, non-empty, executable regular file |
 | `boot_args` | string | `"console=ttyS0 reboot=k panic=1 pci=off init=/init …"` | Complete kernel command line. The shipped default also includes DAMON memory-reclaim and free-page-reporting parameters; see `config/default.toml` for the full value. |
 | `allowed_extra_boot_args_prefixes` | array of strings | `[]` | Allowed prefixes for `extraBootArgs` on cold-start sandboxes. If empty, no request-provided extra boot args are appended |
+| `free_page_reporting` | bool | `true` | Allow the balloon device to report free guest pages to Firecracker at cold boot. Set `false` on a dedicated benchmark worker to test the cost of reclaiming those pages. Budget for higher resident memory. The balloon device, OOM deflation and guest DAMON settings remain in place. Restores inherit the saved device state. Rebuild templates to change it. |
 | `socket_timeout_secs` | integer | `3` | Max seconds to wait for the Firecracker API socket |
 | `socket_poll_ms` | integer | `1` | Poll interval (ms) for checking socket availability |
 | `work_dir` | string | `"$AENV_HOME/firecracker-work"` | Parent directory for per-sandbox Firecracker work directories. These dirs contain runtime sockets, symlinks, local logs, and writable OverlayBD upper layer data such as `overlaybd/upper.data` and `overlaybd/upper.index` |
 | `serial_dir` | string | `"$AENV_HOME/logs/serial"` | Directory for persistent Firecracker logs when enabled (per-sandbox subdirectories). Setting this path alone does not enable logging |
 | `log_level` | string | unset (disabled) | Optional Firecracker log level (`Error`, `Warning`, `Info`, `Debug`, `Trace`, case-insensitive). A non-empty value enables `firecracker.log` and stdout/stderr capture in each sandbox's log directory. Empty/unset discards stdout/stderr and creates no log files or per-sandbox log directories. Explicit Rust stdout/stderr destinations still enable the requested stream |
+
+## `[qemu]`
+
+Optional QEMU (q35 + KVM) backend for Linux x86_64 KVM hosts, selected per
+cold start with `backend: "qemu"`. The runtime and q35 kernel are downloaded
+from `config/deps_manifest.toml` when a QEMU sandbox first starts, not at server
+startup. Pausing, snapshotting and forking a QEMU sandbox need the AgentENV
+QEMU patch that the manifest's runtime carries; with an unpatched
+`binary_path`, the operation fails and the sandbox keeps running. Like
+Firecracker's, a paused or snapshotted QEMU guest keeps its RAM in a memory
+image under the sandbox's storage directory, and snapshots record the guest
+machine (`boot_args` and `guest_os`) for warm starts and forks. QEMU snapshots
+and forks do not support attached volumes or extra drives.
+
+Windows guests boot with the runtime's `share/qemu` UEFI firmware. The first
+start of a Windows disk that lacks windows-envd also downloads windows-envd
+and the offline NTFS/registry tools that install it (`[windows_envd]` in the
+manifest) to `$AENV_HOME/deps/windows-envd/<version>`. The prepared
+disk config and metadata are cached under `<image.cache.root_dir>/qemu`, and
+the baked layer is stored in the shared commit store. Installing
+windows-envd briefly uses `CAP_SYS_ADMIN` to add a partition node for the
+disk's ublk device.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `binary_path` | string | `$AENV_HOME/deps/qemu/<manifest-version>/bin/qemu-system-x86_64` | Optional `qemu-system-x86_64` override. Its runtime must keep `share/qemu` (firmware) beside `bin` |
+| `kernel_image_path` | string | `$AENV_HOME/deps/kernel/<manifest-version>/vmlinux.bin` | Optional guest kernel override. q35 needs `CONFIG_PCI`, `CONFIG_VIRTIO_PCI`, `CONFIG_VIRTIO_BLK` and `CONFIG_VIRTIO_NET` built in; the Firecracker kernel lacks them |
+| `boot_args` | string | `"console=ttyS0 reboot=k panic=1 mitigations=off page_reporting.page_reporting_order=6"` | Complete kernel command line for Linux guests. `root`, `init`, and per-boot network/extra arguments are appended by AgentENV |
+| `allowed_extra_boot_args_prefixes` | array of strings | `[]` | Allowed prefixes for `extraBootArgs` on cold-start sandboxes. If empty, no request-provided extra boot args are appended |
+| `socket_timeout_secs` | integer | `10` | Max seconds to wait for the QEMU QMP socket |
+| `socket_poll_ms` | integer | `10` | Poll interval (ms) for checking QMP socket availability |
+| `work_dir` | string | `"$AENV_HOME/qemu-work"` | Parent directory for per-sandbox QEMU work directories. These dirs contain the QMP socket, symlinks, local logs, and writable OverlayBD upper layer data |
+| `serial_dir` | string | `"$AENV_HOME/logs/serial"` | Directory for persistent QEMU logs when enabled (per-sandbox subdirectories). Setting this path alone does not enable logging |
+| `log_level` | string | unset (disabled) | Optional QEMU log level (`Error`, `Warning`, `Info`, `Debug`, `Trace`). A non-empty value keeps QEMU's console and error logs under `serial_dir` after the sandbox stops. Empty/unset discards the guest console and keeps only QEMU's error output in the ephemeral work directory |
 
 ## `[kernel]`
 
@@ -240,6 +275,18 @@ Environment variable override:
 
 - `AENV_SANDBOX_PROXY_DOMAINS`
 
+## `[network]`
+
+Guest-facing network settings.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `guest_dns_server` | `"auto"` or IPv4 address | `"auto"` | Resolver advertised to guests through the kernel `ip=` boot argument. `"auto"` selects the first node resolver that node egress policy permits, skipping candidates inside `always_denied_cidrs` or the internal pools; if none qualifies, AgentENV logs the skipped candidates and falls back to `8.8.8.8`. An explicit address is always advertised, and the server refuses to start when it falls inside a denied destination. |
+
+Environment variable override:
+
+- `AENV_NETWORK_GUEST_DNS_SERVER`
+
 ## `[network.egress]`
 
 Node-level sandbox egress guardrails. These rules are installed before
@@ -375,7 +422,7 @@ Node-level observability and host metrics collection.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `true` | Enable the node/admin observability service. When disabled, `/nodes` returns an empty list and `/nodes/{nodeID}` returns `404` |
+| `enabled` | boolean | `true` | Enable the node/admin observability service. When disabled, `/nodes` returns an empty list and both `/nodes/{nodeID}` and `/nodes/{nodeID}/sandboxes` return `404` |
 
 When observability is enabled, host CPU/memory/disk metrics are collected at request time. CPU percent is computed from two samples; the first node metrics request waits about 100ms to return a measured value.
 
@@ -435,7 +482,7 @@ Custom extension service configuration. When `url` is unset, the integration is 
 ## `[database]`
 
 Unified SQL metadata catalog settings (`snapshots`, `volumes`, `images`,
-`image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`). Use a shared
+`build_jobs`, `layers`, `layer_heads`, `gc_pins`). Use a shared
 PostgreSQL database or standalone `server metadata serve` service for nodes
 sharing a repository.
 
@@ -516,22 +563,22 @@ for host setup and enablement.
 
 ## `[snapshot.memory_startup_pack]`
 
-Optional startup-memory trace recording and best-effort prefetch for both
-`oss` and `posix_fs` repositories. It is disabled by default. Publishing never
-waits for recording: a completed trace is encoded as a SHA-256-verified
-manifest and attached to the already committed snapshot. Snapshots without a
-descriptor, with a missing/corrupt manifest, or with a failed prefetch always
-resume through the ordinary on-demand path.
+For both `oss` and `posix_fs` repositories, the capture node briefly resumes a
+temporary VM in the background to record startup memory reads. Recording and
+prefetching are enabled by default. Publishing does not wait for recording.
+The recorder attaches a SHA-256-verified manifest to the committed snapshot.
+If the manifest is missing or corrupt, or prefetch fails, resume reads pages
+on demand.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Record a first-touch trace after capture and persist a manifest when recording succeeds. |
+| `enabled` | boolean | `true` | Record a first-touch trace after capture and persist a manifest when recording succeeds. |
 | `record_min_window_ms` | integer | `200` | Minimum recorder observation window after its first read. |
 | `record_quiet_ms` | integer | `300` | Stop recording after this quiet interval. |
 | `record_max_window_ms` | integer | `2000` | Hard recorder observation-window cap. |
 | `record_budget_secs` | integer | `10` | Best-effort recording budget; it never blocks the snapshot publish. |
 | `max_pack_bytes` | integer | `1073741824` | Maximum recorded page-data budget and POSIX logical prefetch budget. |
-| `consume_enabled` | boolean | `false` | Enable resume-time prefetch; leave disabled for rollout and A/B comparisons. |
+| `consume_enabled` | boolean | `true` | Prefetch pages on resume when a manifest is available. Set to `false` to disable prefetch independently of recording. |
 | `consume_timeout_secs` | integer | `30` | Deadline for queueing and dispatching further prefetch reads; an in-kernel read may outlive it. |
 
 For POSIX, the resolver hands the normal sandbox start path a `LocalPath`
@@ -553,17 +600,18 @@ physical-range planner and executor. Prefetch is not a correctness dependency.
 
 ## `[snapshot.gc]`
 
-Optional background garbage collection for retired snapshots and unreferenced
-shared layers. When enabled, the loop runs only on processes hosting an
-embedded metadata server (single-node `server`, direct-PostgreSQL `server`, or
-standalone `server metadata serve`); nodes connected via an `http(s)://`
-`database.url` leave collection to `server metadata serve`. Multi-node
-PostgreSQL deployments coordinate via a PostgreSQL advisory lock.
+Background garbage collection for retired snapshots and unreferenced shared
+layers, enabled by default. Runs only on processes hosting an embedded metadata
+server (single-node `server`, direct-PostgreSQL `server`, or standalone
+`server metadata serve`); nodes using an `http(s)://` `database.url` leave
+collection to `server metadata serve`. PostgreSQL deployments elect one
+periodic scheduler per database via a session advisory lock and serialize
+individual sweeps with a separate lock.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Enable periodic background garbage collection. |
-| `interval_secs` | integer | `300` | Seconds between background GC sweeps (must be `> 0` when enabled). |
+| `enabled` | boolean | `true` | Enable periodic background garbage collection (manual `server snapshot gc` remains available when `false`). |
+| `interval_secs` | integer | `300` | Seconds between background GC sweeps, plus up to 10% jitter capped at 30 s (must be `> 0` when enabled). |
 | `batch_limit` | integer | `64` | Maximum retired snapshots / released heads processed per sweep (must be `> 0` when enabled). |
 
 Environment variable overrides:
@@ -742,7 +790,7 @@ the default path on every startup.
 | `overlaybd_global_config_path` | string | `"$AENV_HOME/overlaybd/mem-overlaybd-global.json"` | Path to the overlaybd global config used for the memory-snapshot ublk backend. Regenerated at startup (manual edits are overwritten); change only to relocate the generated file. |
 | `track_dirty_pages` | bool | `true` | Enable Firecracker KVM dirty-page tracking for memory snapshots. PVM automatically disables it because this combination has not been tested. Memory snapshot packaging always uses the direct OverlayBD path. Set `AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES=false` to disable it. |
 | `capture_concurrency` | integer | `4` | Chunk reads of guest memory in flight while the capture of a Distributed snapshot copies dirty memory into a new layer. Each read runs on a blocking thread, and at most 16 run at once. Pauses, Local snapshots and a capture that seals the upper of a resumed pause write a sparse upper and do not use it. |
-| `clear_dirty_pages` | bool | `false` | Opt-in: commit memory snapshot baselines into the runtime chain and call Firecracker `PUT /vm/dirty-memory-ranges/clear` before resuming so subsequent snapshots export only new dirty pages. Automatically degrades if the host Firecracker binary does not expose the endpoint. Set `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true` to enable. |
+| `clear_dirty_pages` | bool | `true` | With dirty-page tracking enabled, clear Firecracker's dirty bits after committing a memory baseline so later snapshots can export only pages changed since the last clear. If Firecracker lacks `PUT /vm/dirty-memory-ranges/clear`, tracking continues without clearing. Set `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=false` to disable clearing. |
 | `clear_dirty_pages_max_overlap_ratio` | float | `0.75` | Overlap threshold in `(0.0, 1.0]` between the current dirty pages and the previous cleared capture; meeting or exceeding it skips one CLEAR before resuming on the next dirty capture. Override with `AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO`. |
 
 ## `[memory_snapshot.background_download]`
@@ -787,10 +835,11 @@ and are then re-fetched on demand.
 ## `[template_build]`
 
 Managed Dockerfile builder resources. The first Dockerfile
-build on a node prepares a reusable builder template (`aenv-builder-<hash>`). Each build mounts
-a separate clone of the repository's shared cache volume (`aenv-buildkit-cache`); concurrent builds do not
-queue for cache ownership. The last successfully published cache updates the shared
-cache volume, with best-effort reuse of concurrent branches.
+build on a node prepares a reusable builder template (`aenv-builder-<hash>`), which every team's
+builds share. Each build mounts a separate clone of its team's cache volume (`aenv-buildkit-cache`);
+teams never share a build cache, and concurrent builds do not queue for cache ownership. The last
+successfully published cache updates the team's cache volume, with best-effort reuse of concurrent
+branches.
 Builder resources do not change the resulting template's CPU or memory.
 
 | Key | Type | Default | Description |

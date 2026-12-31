@@ -38,6 +38,7 @@
   - [Application Ingress Authentication](./concepts/authentication/application-ingress.md)
   - [Secure Sandbox Authentication](./concepts/authentication/secure-sandbox.md)
   - [Sandbox Access-Token Seed](./concepts/authentication/access-token-seed.md)
+- [Teams](./concepts/teams.md)
 - [Sandboxes](./concepts/sandboxes/index.md)
   - [Starting a Sandbox](./concepts/sandboxes/starting.md)
   - [Working with Sandboxes](./concepts/sandboxes/working.md)
@@ -83,6 +84,7 @@
 # Developer Internals
 
 - [System Architecture](./internals/architecture.md)
+- [Read-only QCOW2 Layers](./internals/qcow2-layers.md)
 - [Sandbox Network Architecture](./internals/networking.md)
 - [Sandbox Internals and Testing](./internals/sandbox-testing.md)
 - [Template Builder and Testing](./internals/template-builder-testing.md)

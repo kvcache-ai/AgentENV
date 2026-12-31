@@ -100,6 +100,15 @@ render_secret_literal() {
 
 cp -R "${SCRIPT_DIR}" "${TEMP_DIR}/k8s"
 cp "${REPO_ROOT}/config/default.toml" "${TEMP_DIR}/k8s/base/config/agentenv.toml"
+# Unset overrides leave the mounted TOML in control, including an explicit opt-out.
+for key in AENV_SNAPSHOT_GC_ENABLED AENV_SNAPSHOT_GC_INTERVAL_SECS AENV_SNAPSHOT_GC_BATCH_LIMIT; do
+  [[ -n "${!key:-}" ]] || continue
+  if [[ "${!key}" == *$'\n'* || "${!key}" == *$'\r'* ]]; then
+    echo "${key} must be a single line" >&2
+    exit 1
+  fi
+  printf '%s=%s\n' "$key" "${!key}"
+done > "${TEMP_DIR}/k8s/base/config/snapshot-gc.env"
 OVERLAY_PATH="${TEMP_DIR}/k8s/overlays/${OVERLAY_NAME}"
 if [[ ! -d "${OVERLAY_PATH}" ]]; then
   echo "unknown overlay: ${OVERLAY_NAME}" >&2

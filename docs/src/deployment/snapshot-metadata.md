@@ -1,7 +1,8 @@
 # Snapshot Metadata & Multi-Node Storage
 
 Starting in v0.3.0, durable catalog metadata lives in SQL (`snapshots`, `volumes`,
-`images`, `image_tags`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`), while
+`images`, `build_jobs`, `layers`, `layer_heads`, `gc_pins`, and the
+[team](../concepts/teams.md) tables `teams` and `team_api_keys`), while
 the artifact repository stores immutable blobs (`snapshot.json`, `vm_state.bin`,
 `memory-startup.pack`, build logs, and `managed-layers/`).
 
@@ -29,7 +30,8 @@ scheme selects the topology:
     run `/server db migrate`.
   - `K8S_OVERLAY=postgres`: deploys in-cluster `postgres:17.4` (`10Gi` PVC).
   - `K8S_OVERLAY=metadata`: adds `Deployment/agentenv-metadata` (`server metadata serve`)
-    on `agentenv-metadata:9230` (plain HTTP, trusted cluster network only; mount
+    on `agentenv-metadata:9230` (plain HTTP authenticated with the admin API key
+    from `Secret/agentenv-auth`; keep it cluster-internal; mount
     the shared POSIX store if running POSIX GC through it).
   - `K8S_OVERLAY=local-dev`: single-node SQLite for local k3s development.
 
@@ -54,7 +56,9 @@ v0.3.0 nodes do not read pre-0.3.0 file-catalog documents or legacy
 `persisted-sandboxes/` state. Before upgrading existing `v0.2.x` deployments:
 
 1. **Drain paused sandboxes** on old nodes (resume, delete, or snapshot them) and
-   stop old writers.
+   stop old writers. Keep background GC disabled (`AENV_SNAPSHOT_GC_ENABLED=false`)
+   until import and verification finish so layers shared with unimported snapshots
+   are not deleted.
 2. **Apply schema migrations** (`server db migrate`).
 3. **Import legacy repository data offline** before starting upgraded nodes:
 
@@ -86,7 +90,16 @@ so GC protects shared layers across all resource types.
 - SQL `gc_pins` protects retired snapshots and managed layers still used by
   running or paused sandboxes; node-local `<snapshot.local_root>/pins.db/`
   reconciles orphaned pins after restarts.
-- Run manually via `server snapshot gc --limit 64`, or enable the built-in loop
-  with `[snapshot.gc] enabled = true` (`AENV_SNAPSHOT_GC_ENABLED=true`) on
-  embedded metadata processes (single-node `server`, direct PostgreSQL nodes, or
-  `server metadata serve`).
+- Background GC is enabled by default (`[snapshot.gc] enabled = true`,
+  `interval_secs = 300`, `batch_limit = 64`) on processes hosting an embedded
+  metadata server:
+  - **SQLite:** local timer on the single server process.
+  - **PostgreSQL:** runtime nodes or standalone `server metadata serve` replicas
+    elect one periodic scheduler per database via a session advisory lock
+    (holding one connection with `idle_session_timeout = 0`; use direct
+    connections or session pooling, not transaction pooling). Standbys retry
+    periodically and wait a full interval before sweeping after failover.
+  - **HTTP metadata clients:** leave scheduling and deletion to `server metadata serve`.
+- Manual `server snapshot gc --limit 64` works even when background GC is
+  disabled and coordinates with scheduled sweeps via a separate sweep advisory
+  lock (returning an empty report if a sweep is already running).

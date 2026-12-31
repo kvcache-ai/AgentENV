@@ -263,6 +263,7 @@ pub fn http_route_label(path: &str) -> &'static str {
         "/sandboxes" => "/sandboxes",
         "/sandboxes-cold" => "/sandboxes-cold",
         "/v2/sandboxes" => "/v2/sandboxes",
+        "/images" => "/images",
         "/snapshots" => "/snapshots",
         "/templates" => "/templates",
         "/v3/templates" => "/v3/templates",
@@ -282,6 +283,15 @@ fn dynamic_route_label(path: &str) -> &'static str {
 
     match (first, second, third, fourth, fifth) {
         (Some("sandboxes"), Some(_), None, None, None) => "/sandboxes/{sandbox_id}",
+        (Some("sandboxes"), Some(id), Some("timeout"), None, None) if !id.is_empty() => {
+            "/sandboxes/{sandbox_id}/timeout"
+        }
+        (Some("sandboxes"), Some(id), Some("connect"), None, None) if !id.is_empty() => {
+            "/sandboxes/{sandbox_id}/connect"
+        }
+        (Some("v2"), Some("sandboxes"), Some(id), Some("connect"), None) if !id.is_empty() => {
+            "/v2/sandboxes/{sandbox_id}/connect"
+        }
         (Some("sandboxes"), Some(_), Some("snapshots"), None, None) => {
             "/sandboxes/{sandbox_id}/snapshots"
         }
@@ -294,6 +304,7 @@ fn dynamic_route_label(path: &str) -> &'static str {
         }
         (Some("sandboxes"), Some(_), Some("fork"), None, None) => "/sandboxes/{sandbox_id}/fork",
         (Some("nodes"), Some(_), None, None, None) => "/nodes/{node_id}",
+        (Some("nodes"), Some(_), Some("sandboxes"), None, None) => "/nodes/{node_id}/sandboxes",
         (Some("proxy"), _, _, _, _) => "/proxy/*",
         _ => "unmatched",
     }
@@ -304,12 +315,40 @@ mod tests {
     use super::http_route_label;
 
     #[test]
+    fn timeout_connect_and_image_route_labels() {
+        for (path, expected) in [
+            ("/sandboxes/sb-1/timeout", "/sandboxes/{sandbox_id}/timeout"),
+            (
+                "/sandboxes/sb-2/connect/",
+                "/sandboxes/{sandbox_id}/connect",
+            ),
+            (
+                "/v2/sandboxes/sb-3/connect",
+                "/v2/sandboxes/{sandbox_id}/connect",
+            ),
+            ("/images", "/images"),
+            ("/images/", "/images"),
+            ("/images/other", "unmatched"),
+            ("/sandboxes//timeout", "unmatched"),
+            ("/v2/sandboxes//connect", "unmatched"),
+            ("/v2/sandboxes/sb-3/timeout", "unmatched"),
+            ("/sandboxes/sb-1/connect/other", "unmatched"),
+        ] {
+            assert_eq!(http_route_label(path), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn route_labels_hide_ids() {
         assert_eq!(
             http_route_label("/sandboxes/sb-1/snapshots"),
             "/sandboxes/{sandbox_id}/snapshots"
         );
         assert_eq!(http_route_label("/nodes/node-a"), "/nodes/{node_id}");
+        assert_eq!(
+            http_route_label("/nodes/node-a/sandboxes"),
+            "/nodes/{node_id}/sandboxes"
+        );
         assert_eq!(http_route_label("/templates"), "/templates");
         assert_eq!(http_route_label("/snapshots"), "/snapshots");
         assert_eq!(http_route_label("/v3/templates"), "/v3/templates");

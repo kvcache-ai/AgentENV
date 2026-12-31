@@ -86,12 +86,19 @@ jobs:
       - name: Set up Docker Buildx
         if: ${{ matrix.e2e_name == 'docker-compose' }}
         uses: docker/setup-buildx-action@v4
+      - name: Resolve runtime source commit
+        if: ${{ matrix.e2e_name == 'docker-compose' }}
+        id: revision
+        run: |
+          commit="$(git rev-parse --short HEAD)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - name: Build AgentENV runtime image
         if: ${{ matrix.e2e_name == 'docker-compose' }}
         uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/docker/Dockerfile.agentenv
+          build-args: AENV_GIT_COMMIT=${{ steps.revision.outputs.commit }}
           load: true
           tags: agentenv-runtime:latest
           cache-from: type=gha,scope=agentenv-runtime
@@ -157,6 +164,7 @@ jobs:
           BUILDCTL_BIN: ${{ runner.temp }}/buildkit/buildctl
           CONFIG_PATH: ${{ github.workspace }}/scripts/buildkit/test-config.toml
           SKIP_BUILD: "1"
+          E2E_EXPECTED_GIT_COMMIT: ${{ steps.revision.outputs.commit }}
           AENV_COMPOSE_TERMINAL_BENCH_TEST: "1"
         run: make test-e2e-compose PROFILE=debug
       - uses: ./.github/actions/sandbox-artifacts-cleanup

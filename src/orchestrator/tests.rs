@@ -1144,6 +1144,7 @@ fn create_request(
     };
 
     CreateSandboxRequest {
+        team_id: crate::types::DEFAULT_TEAM_ID,
         source: SandboxLaunchSource::Snapshot(Box::new(
             crate::snapshot::SnapshotHandle::mock_record(),
         )),
@@ -1203,9 +1204,12 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
     };
     let created = orchestrator
         .create_sandbox(CreateSandboxRequest {
+            team_id: crate::types::DEFAULT_TEAM_ID,
             source: SandboxLaunchSource::Image {
                 image_ref: "ubuntu:24.04".to_string(),
                 build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                    backend: Default::default(),
+                    guest_os: Default::default(),
                     layers: Some(Default::default()),
                     image_config_path: PathBuf::from("/tmp/ubuntu-image.json"),
                     context: Default::default(),
@@ -1299,6 +1303,32 @@ async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()
 }
 
 #[tokio::test]
+async fn vnc_socket_reports_backend_console() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    assert!(orchestrator.vnc_socket(created.id).await?.is_none());
+
+    behavior.set_vnc_socket(PathBuf::from("/run/vnc.socket"));
+    assert_eq!(
+        orchestrator.vnc_socket(created.id).await?,
+        Some(PathBuf::from("/run/vnc.socket"))
+    );
+
+    let missing = SandboxId::new();
+    assert!(matches!(
+        orchestrator.vnc_socket(missing).await,
+        Err(OrchestratorError::SandboxNotFound(id)) if id == missing
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());
@@ -1311,6 +1341,7 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
         SandboxNetworkEgressPolicy::new(
             Some(vec!["8.8.8.8".to_string()]),
             Some(vec!["203.0.113.0/24".to_string()]),
+            Some(&["1.1.1.1".to_string()]),
         )
         .unwrap(),
     );
@@ -1323,12 +1354,14 @@ async fn sandbox_network_policy_is_applied_and_persisted() -> Result<()> {
     let updated_policy = SandboxNetworkPolicy::new(
         true,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]), None)
+            .unwrap(),
     );
     let expected_policy = SandboxNetworkPolicy::new(
         false,
         BaseSandboxNetworkPolicy::Allow,
-        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()])).unwrap(),
+        SandboxNetworkEgressPolicy::new(None, Some(vec!["198.51.100.0/24".to_string()]), None)
+            .unwrap(),
     );
     orchestrator
         .replace_sandbox_network_policy(created.id, updated_policy)
@@ -1888,6 +1921,45 @@ async fn capture_snapshot_recoverable_failure_rolls_back_to_running_and_allows_r
     assert_eq!(retry.captured_snapshot.id(), &snapshot_id);
 
     orchestrator.delete_sandbox(sandbox_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_snapshot_terminal_failure_stops_and_removes_sandbox() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::Snapshot,
+        MockAction::FailTerminal {
+            message: "snapshot failed after sealing the upper layer".into(),
+        },
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    let error = orchestrator
+        .capture_snapshot(
+            sandbox.id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
+        .await
+        .expect_err("terminal capture failure must reach the caller");
+    assert!(matches!(
+        error,
+        OrchestratorError::SandboxOperationFailed {
+            operation: SandboxOperation::Snapshot,
+            ..
+        }
+    ));
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    assert_proxy_not_found(&orchestrator, &sandbox.id).await?;
+    assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
     Ok(())
 }
 
@@ -2738,12 +2810,13 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     let rpc1 = tokio::spawn(transport::serve_tcp(
         listener1,
         server1.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx1.await;
             Ok(())
         },
     ));
-    let meta = transport::connect(&addr.to_string()).await?;
+    let meta = transport::connect(&addr.to_string(), "metadata-test-token").await?;
     let volumes = Arc::new(VolumeManager::open_with_metadata(
         temp.path().join("volumes"),
         repository.clone(),
@@ -2771,6 +2844,7 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         .await?;
     let volume = VolumeRecord {
         id: "vol_missing_backing".to_owned(),
+        team_id: agentenv_domain::DEFAULT_TEAM_ID,
         name: "missing-backing".to_owned(),
         mode: VolumeMode::Exclusive,
         size_mb: 1024,
@@ -2790,7 +2864,9 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         })
         .await?;
     let deleted = orchestrator.delete_sandbox(sandbox.id).await;
-    let record = volumes.get(&volume.id).await?;
+    let record = volumes
+        .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+        .await?;
     assert_eq!(record.status, VolumeStatus::Failed);
     assert!(deleted.is_err());
     assert!(thawed.load(Ordering::SeqCst));
@@ -2825,7 +2901,7 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         Arc::new(move || {
             let record = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current()
-                    .block_on(volumes_hook.get(&volume_id))
+                    .block_on(volumes_hook.get(crate::types::Scope::DEFAULT_TEAM, &volume_id))
                     .unwrap()
             });
             assert_eq!(
@@ -2860,18 +2936,24 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
     let rpc2 = tokio::spawn(transport::serve_tcp(
         listener2,
         server2.clone(),
+        "metadata-test-token",
         async move {
             let _ = stop_rx2.await;
             Ok(())
         },
     ));
     assert_eq!(
-        volumes.get(&volume.id).await?.reserved_by_sandbox_id,
+        volumes
+            .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+            .await?
+            .reserved_by_sandbox_id,
         Some(sandbox.id.to_string())
     );
     orchestrator.delete_sandbox(sandbox.id).await?;
     assert_eq!(behavior.stop_calls(), 1, "cleanup must not stop twice");
-    let record = volumes.get(&volume.id).await?;
+    let record = volumes
+        .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+        .await?;
     assert_eq!(record.status, VolumeStatus::Failed);
     assert!(record.reserved_by_sandbox_id.is_none());
     assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
@@ -3050,6 +3132,7 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         .await?;
     let volume = VolumeRecord {
         id: "vol_missing_backing".to_owned(),
+        team_id: agentenv_domain::DEFAULT_TEAM_ID,
         name: "missing-backing".to_owned(),
         mode: VolumeMode::Exclusive,
         size_mb: 1024,
@@ -3067,7 +3150,7 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         Arc::new(move || {
             let record = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current()
-                    .block_on(volumes_hook.get(&volume_id))
+                    .block_on(volumes_hook.get(crate::types::Scope::DEFAULT_TEAM, &volume_id))
                     .unwrap()
             });
             assert_eq!(
@@ -3086,7 +3169,9 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         })
         .await?;
     let deleted = orchestrator.delete_sandbox(sandbox.id).await;
-    let record = volumes.get(&volume.id).await?;
+    let record = volumes
+        .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+        .await?;
     assert_eq!(record.status, VolumeStatus::Failed);
     deleted?;
     assert!(orchestrator.store.get(&sandbox.id).await?.is_none());
@@ -3124,6 +3209,7 @@ async fn forced_pause_pin_failure_marks_volume_failed() -> anyhow::Result<()> {
         .await?;
     let volume = VolumeRecord {
         id: "vol_unsealed".to_owned(),
+        team_id: agentenv_domain::DEFAULT_TEAM_ID,
         name: "unsealed".to_owned(),
         mode: VolumeMode::Exclusive,
         size_mb: 1024,
@@ -3163,7 +3249,9 @@ async fn forced_pause_pin_failure_marks_volume_failed() -> anyhow::Result<()> {
 
     assert!(err.to_string().contains("pin paused sandbox image refs"));
     assert_eq!(behavior.stop_calls(), 1);
-    let record = volumes.get(&volume.id).await?;
+    let record = volumes
+        .get(crate::types::Scope::DEFAULT_TEAM, &volume.id)
+        .await?;
     assert_eq!(record.status, VolumeStatus::Failed);
     assert!(record.reserved_by_sandbox_id.is_none());
     Ok(())
@@ -6192,6 +6280,7 @@ async fn fork_sandbox_terminal_failure_removes_source_and_cleans_up_metrics() ->
     ));
 
     // Source sandbox must be gone and all metrics zeroed.
+    assert_eq!(behavior.stop_calls(), 1);
     assert!(
         orchestrator.get_sandbox(&source.id).await?.is_none(),
         "source sandbox must be removed after a terminal fork failure"
@@ -7039,5 +7128,103 @@ async fn shutdown_drains_detached_pause_teardown_tasks() -> Result<()> {
     let _ = allow_exit_tx.send(());
     shutdown_fut.await.expect("join shutdown")?;
     assert!(reaped.load(Ordering::Acquire));
+    Ok(())
+}
+
+fn qemu_create_request(
+    timeout_action: SandboxTimeoutAction,
+    auto_resume: bool,
+) -> CreateSandboxRequest {
+    CreateSandboxRequest {
+        team_id: crate::types::DEFAULT_TEAM_ID,
+        source: SandboxLaunchSource::Image {
+            image_ref: "ubuntu:24.04".into(),
+            build_spec: Box::new(crate::sandbox::FreshSandboxBuildSpec {
+                backend: crate::sandbox::SandboxBackendKind::Qemu,
+                guest_os: Default::default(),
+                layers: Some(Default::default()),
+                image_config_path: "/tmp/qemu-test-image.json".into(),
+                context: Default::default(),
+                resources: Default::default(),
+                extra_drives: Vec::new(),
+                extra_boot_args: None,
+            }),
+            image_configs: Default::default(),
+        },
+        extra_drives: Vec::new(),
+        extra_drives_in_snapshot: false,
+        timeout: Some(Duration::from_secs(300)),
+        timeout_action,
+        paused_retention: None,
+        auto_resume,
+        user_metadata: None,
+        env_vars: None,
+        network_policy: Default::default(),
+        secure: false,
+        custom_extension_params: None,
+        volume_mounts: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn qemu_sandbox_pauses_and_supports_snapshot_and_fork() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(qemu_create_request(SandboxTimeoutAction::Pause, true))
+        .await?;
+    assert_eq!(created.backend, crate::sandbox::SandboxBackendKind::Qemu);
+    let config = ConfigManager::global_config();
+    assert_eq!(
+        created.runtime_versions.kernel_version,
+        config.resolved_qemu_kernel_version()
+    );
+    assert_eq!(
+        created.runtime_versions.vmm_version,
+        config.resolved_qemu_version()
+    );
+    orchestrator
+        .capture_snapshot(
+            created.id,
+            crate::snapshot::SnapshotId::generate(),
+            crate::snapshot::SnapshotPlacement::Distributed,
+        )
+        .await?;
+    let outcomes = orchestrator
+        .fork_sandbox(created.id, 1, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(outcomes.len(), 1);
+    let child = outcomes.into_iter().next().expect("one fork result")?;
+    assert_ne!(child.id, created.id);
+    assert_eq!(child.backend, crate::sandbox::SandboxBackendKind::Qemu);
+    assert_eq!(child.state, SandboxState::Running);
+    assert_proxy_ready(&orchestrator, &child.id).await?;
+    orchestrator.delete_sandbox(child.id).await?;
+    assert_proxy_ready(&orchestrator, &created.id).await?;
+
+    orchestrator.pause_sandbox(created.id).await?;
+    assert_eq!(
+        orchestrator.get_sandbox(&created.id).await?.unwrap().state,
+        SandboxState::Paused
+    );
+    let resumed = orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(resumed.state, SandboxState::Running);
+    assert_eq!(resumed.backend, crate::sandbox::SandboxBackendKind::Qemu);
+
+    // Shutdown saves a running QEMU sandbox as it does a Firecracker one.
+    let persisted = persister.calls().len();
+    orchestrator.shutdown().await?;
+    assert_eq!(
+        orchestrator.get_sandbox(&created.id).await?.unwrap().state,
+        SandboxState::Paused
+    );
+    assert!(persister.calls()[persisted..].contains(&RecordingCall::PersistPaused));
     Ok(())
 }

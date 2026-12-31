@@ -9,6 +9,51 @@ import (
 	schedulerv1 "agentenv/services/api/proto"
 )
 
+func TestRandomHealthyNodeFiltersBeforeSampling(t *testing.T) {
+	now := time.Unix(1000, 0)
+	registry := NewAtomicNodeRegistry(nil, time.Minute)
+	registry.Set([]Node{{ID: "a"}, {ID: "b"}, {ID: "d"}}, []Node{{ID: "c"}})
+	eligible := func(nodeID string, observed bool) bool {
+		return observed && nodeID != "d"
+	}
+	report := func(id string, status schedulerv1.NodeStatus, at time.Time) {
+		t.Helper()
+		req := heartbeatFor(id, "instance")
+		req.Snapshot = &schedulerv1.NodeSnapshot{Status: status}
+		if _, _, err := registry.Heartbeat(req, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// b has no report and the filter excludes d even though it reported.
+	// Only c has an eligible fresh report, but discovery marks it as draining.
+	report("a", statusDraining, now.Add(-2*time.Minute))
+	report("c", statusReady, now)
+	report("d", statusReady, now)
+	if node, ok := registry.RandomHealthyNode(now, false, eligible); ok {
+		t.Fatalf("selected %q without an eligible active node", node.ID)
+	}
+	if node, ok := registry.RandomHealthyNode(now, true, eligible); !ok || node.ID != "c" {
+		t.Fatalf("expected draining fallback c, got %q, ok=%v", node.ID, ok)
+	}
+	if node, ok := registry.RandomHealthyNode(now, true, func(string, bool) bool { return false }); ok {
+		t.Fatalf("selected %q despite rejecting all nodes", node.ID)
+	}
+
+	// The active node must win over drains both before and after it in ID order.
+	report("a", statusDraining, now)
+	report("b", statusReady, now)
+	allocs := testing.AllocsPerRun(100, func() {
+		node, ok := registry.RandomHealthyNode(now, true, eligible)
+		if !ok || node.ID != "b" {
+			t.Fatalf("expected active node b, got %q, ok=%v", node.ID, ok)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected allocation-free node selection, got %v allocations", allocs)
+	}
+}
+
 func TestListObservedFiltersByCluster(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}, {ID: "node-b", Endpoint: "http://node-b"}}, 30*time.Second)
 	now := time.Unix(100, 0)
@@ -48,23 +93,85 @@ func TestNodeRegistryHeartbeatRejectsUnknownNode(t *testing.T) {
 	}
 }
 
-func TestObservedNodeBecomesUnhealthyAfterTTL(t *testing.T) {
+func TestObservedStatusChangedAt(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, time.Second)
 	start := time.Unix(100, 0)
-
-	registry.Heartbeat(&schedulerv1.HeartbeatRequest{
+	req := &schedulerv1.HeartbeatRequest{
 		NodeId:            "node-a",
 		ClusterId:         "cluster-a",
 		ServiceInstanceId: "svc-a",
-		Snapshot:          &schedulerv1.NodeSnapshot{Status: schedulerv1.NodeStatus_NODE_STATUS_READY},
-	}, start)
-
-	node, ok := registry.GetObserved("node-a", "cluster-a", start.Add(2*time.Second))
-	if !ok {
-		t.Fatal("expected observed node")
+		Snapshot:          &schedulerv1.NodeSnapshot{Status: statusReady},
 	}
-	if got := node.GetSnapshot().GetStatus(); got != schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY {
-		t.Fatalf("expected status %v, got %v", schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY, got)
+	report := func(offset int) {
+		t.Helper()
+		if _, _, err := registry.Heartbeat(req, start.Add(time.Duration(offset)*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(offset int, want schedulerv1.NodeStatus, since int) {
+		t.Helper()
+		node, ok := registry.GetObserved("node-a", "cluster-a", start.Add(time.Duration(offset)*time.Millisecond))
+		snap := node.GetSnapshot()
+		if !ok || snap.GetStatus() != want || snap.GetStatusChangedAtUnixMs() != start.UnixMilli()+int64(since) {
+			t.Fatalf("at +%dms got %v, want %v since +%dms", offset, snap, want, since)
+		}
+	}
+	// An older runtime omits the timestamp. Use its first observation.
+	report(0)
+	report(100)
+	check(100, statusReady, 0)
+	req.Snapshot.Status = statusDraining
+	req.Snapshot.StatusChangedAtUnixMs = start.UnixMilli() + 150
+	report(200)
+	check(200, statusDraining, 150)
+	check(1200, statusDraining, 150)
+	check(1201, schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY, 1200)
+	check(2000, schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY, 1200)
+	report(2100)
+	report(2200)
+	check(2200, statusDraining, 2100)
+	// A gap also counts when there was no intervening read.
+	report(3500)
+	check(3500, statusDraining, 3500)
+	req.ServiceInstanceId = "svc-b"
+	req.Snapshot.StatusChangedAtUnixMs = start.UnixMilli() + 3550
+	report(3600)
+	check(3600, statusDraining, 3550)
+	// Expiring a report that was already unhealthy is not a transition.
+	req.Snapshot.Status = schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY
+	req.Snapshot.StatusChangedAtUnixMs = start.UnixMilli() + 3650
+	report(3700)
+	check(4800, schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY, 3650)
+}
+
+func TestDiscoveryStatusChangedAt(t *testing.T) {
+	nodes := []Node{{ID: "node-a"}}
+	registry := NewAtomicNodeRegistry(nodes, time.Minute)
+	req := &schedulerv1.HeartbeatRequest{
+		NodeId:   "node-a",
+		Snapshot: &schedulerv1.NodeSnapshot{Status: statusReady, StatusChangedAtUnixMs: 1234},
+	}
+	registry.Heartbeat(req, time.Now())
+	before := time.Now().UnixMilli()
+	registry.Set(nil, nodes)
+	drainedAt := registry.ListObserved("", time.Now())[0].GetSnapshot().GetStatusChangedAtUnixMs()
+	if drainedAt < before || drainedAt > time.Now().UnixMilli() {
+		t.Fatalf("unexpected discovery drain timestamp %d", drainedAt)
+	}
+	registry.Set(nil, nodes)
+	for _, state := range []schedulerv1.NodeStatus{statusDraining, statusReady} {
+		req.Snapshot.Status = state
+		registry.Heartbeat(req, time.Now())
+		snap := registry.ListObserved("", time.Now())[0].GetSnapshot()
+		if snap.GetStatus() != statusDraining || snap.GetStatusChangedAtUnixMs() != drainedAt {
+			t.Fatalf("discovery drain was overwritten by %v: %v", state, snap)
+		}
+	}
+	before = time.Now().UnixMilli()
+	registry.Set(nodes, nil)
+	snap := registry.ListObserved("", time.Now())[0].GetSnapshot()
+	if snap.GetStatus() != statusReady || snap.GetStatusChangedAtUnixMs() < before || snap.GetStatusChangedAtUnixMs() > time.Now().UnixMilli() {
+		t.Fatalf("unexpected status after discovery recovery: %v", snap)
 	}
 }
 
@@ -184,6 +291,105 @@ func TestListP2pPeersReturnsOnlyReadyMatchingPeers(t *testing.T) {
 	}
 }
 
+func TestFilterP2pPeersStopsAfterEnoughMatches(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{{ID: "node-b", Endpoint: "http://node-b"}}, defaultObservedReportTTL)
+	now := time.Unix(100, 0)
+	registry.Heartbeat(&schedulerv1.HeartbeatRequest{
+		NodeId:            "node-b",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-node-b",
+		Snapshot:          &schedulerv1.NodeSnapshot{Status: schedulerv1.NodeStatus_NODE_STATUS_READY},
+		P2PEndpoint:       &schedulerv1.P2PEndpoint{Backend: "iroh", Address: "node-b-iroh-endpoint"},
+	}, now)
+
+	visited := 0
+	nodeIDs := func(yield func(string) bool) {
+		for _, id := range []string{"stale", "node-b", "later"} {
+			visited++
+			if !yield(id) {
+				return
+			}
+		}
+	}
+	peers := registry.FilterP2pPeers("cluster-1", "iroh", nodeIDs, 1, "", now)
+	if len(peers) != 1 || peers[0].GetNodeId() != "node-b" || visited != 2 {
+		t.Fatalf("got %v after visiting %d candidates, want node-b after 2", peers, visited)
+	}
+	if peers := registry.FilterP2pPeers("cluster-1", "iroh", nil, 1, "", now); len(peers) != 0 {
+		t.Fatalf("empty candidates returned unindexed peers: %v", peers)
+	}
+}
+
+func TestP2pEligibilitySharesObservedStatusDerivation(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{
+		{ID: "node-ready", Endpoint: "http://node-ready"},
+		{ID: "node-expired", Endpoint: "http://node-expired"},
+		{ID: "node-unspecified", Endpoint: "http://node-unspecified"},
+	}, defaultObservedReportTTL)
+	registry.Set(
+		[]Node{
+			{ID: "node-ready", Endpoint: "http://node-ready"},
+			{ID: "node-expired", Endpoint: "http://node-expired"},
+			{ID: "node-unspecified", Endpoint: "http://node-unspecified"},
+		},
+		[]Node{{ID: "node-lingering", Endpoint: "http://node-lingering"}},
+	)
+	start := time.Unix(100, 0)
+	for _, item := range []struct {
+		id     string
+		status schedulerv1.NodeStatus
+	}{
+		{id: "node-ready", status: schedulerv1.NodeStatus_NODE_STATUS_READY},
+		{id: "node-expired", status: schedulerv1.NodeStatus_NODE_STATUS_READY},
+		{id: "node-unspecified", status: schedulerv1.NodeStatus_NODE_STATUS_UNSPECIFIED},
+		{id: "node-lingering", status: schedulerv1.NodeStatus_NODE_STATUS_READY},
+	} {
+		registry.Heartbeat(&schedulerv1.HeartbeatRequest{
+			NodeId:            item.id,
+			ClusterId:         "cluster-1",
+			ServiceInstanceId: "svc-" + item.id,
+			Snapshot:          &schedulerv1.NodeSnapshot{Status: item.status},
+			P2PEndpoint:       &schedulerv1.P2PEndpoint{Backend: "iroh", Address: item.id + "-iroh-endpoint"},
+		}, start)
+	}
+	registry.mu.Lock()
+	expired := registry.observed["node-expired"]
+	expired.reportTTL = time.Second
+	registry.observed["node-expired"] = expired
+	registry.mu.Unlock()
+
+	now := start.Add(2 * time.Second)
+	peers := registry.ListP2pPeers("cluster-1", "iroh", "", now)
+	if len(peers) != 1 || peers[0].GetNodeId() != "node-ready" {
+		t.Fatalf("expected only node-ready peer, got %v", peers)
+	}
+
+	visited := 0
+	nodeIDs := func(yield func(string) bool) {
+		for _, id := range []string{"node-expired", "node-lingering", "node-unspecified", "node-ready", "later"} {
+			visited++
+			if !yield(id) {
+				return
+			}
+		}
+	}
+	filtered := registry.FilterP2pPeers("cluster-1", "iroh", nodeIDs, 1, "", now)
+	if len(filtered) != 1 || filtered[0].GetNodeId() != "node-ready" || visited != 4 {
+		t.Fatalf("got %v after visiting %d candidates, want node-ready after 4", filtered, visited)
+	}
+
+	statuses := map[string]schedulerv1.NodeStatus{}
+	for _, node := range registry.ListObserved("cluster-1", now) {
+		statuses[node.GetNodeId()] = node.GetSnapshot().GetStatus()
+	}
+	if statuses["node-ready"] != schedulerv1.NodeStatus_NODE_STATUS_READY ||
+		statuses["node-lingering"] != schedulerv1.NodeStatus_NODE_STATUS_LINGERING ||
+		statuses["node-expired"] != schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY ||
+		statuses["node-unspecified"] != schedulerv1.NodeStatus_NODE_STATUS_CONNECTING {
+		t.Fatalf("unexpected derived statuses: %v", statuses)
+	}
+}
+
 func TestListP2pPeersDropsExpiredAndUnregisteredNodes(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{
 		{ID: "node-a", Endpoint: "http://node-a"},
@@ -292,16 +498,12 @@ func TestLingeringNodeBecomesUnhealthyAfterTTL(t *testing.T) {
 
 func heartbeatWithConfig(t *testing.T, registry *AtomicNodeRegistry, nodeID, clusterID, svcID, cpuJSON string) string {
 	t.Helper()
-	var mi *schedulerv1.MachineInfo
-	if cpuJSON != "" {
-		mi = &schedulerv1.MachineInfo{CpuConfigJson: cpuJSON}
-	}
 	_, cpuConfigJSON, err := registry.Heartbeat(
 		&schedulerv1.HeartbeatRequest{
 			NodeId:            nodeID,
 			ClusterId:         clusterID,
 			ServiceInstanceId: svcID,
-			MachineInfo:       mi,
+			MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cpuJSON},
 		},
 		time.Unix(100, 0),
 	)
@@ -309,6 +511,22 @@ func heartbeatWithConfig(t *testing.T, registry *AtomicNodeRegistry, nodeID, clu
 		t.Fatalf("heartbeat: %v", err)
 	}
 	return cpuConfigJSON
+}
+
+func heartbeatWithConfigAndRequest(t *testing.T, registry *AtomicNodeRegistry, nodeID, clusterID, svcID, cpuJSON string) (string, bool) {
+	t.Helper()
+	req := &schedulerv1.HeartbeatRequest{
+		NodeId:            nodeID,
+		ClusterId:         clusterID,
+		ServiceInstanceId: svcID,
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cpuJSON},
+	}
+	now := time.Unix(100, 0)
+	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, now, now, true, true)
+	if err != nil || !applied {
+		t.Fatalf("heartbeat ingest: applied=%v err=%v", applied, err)
+	}
+	return cpuConfigJSON, requestCPUConfig
 }
 
 func TestHeartbeatReturnsCpuIntersectionForSingleNode(t *testing.T) {
@@ -625,7 +843,7 @@ func TestPullIngestDoesNotConsumeCpuIntersection(t *testing.T) {
 		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cfg},
 	}
 	now := time.Unix(200, 0)
-	if _, _, applied, err := registry.Ingest(pulled, now.Add(-time.Second), now, false); err != nil || !applied {
+	if _, _, _, applied, err := registry.Ingest(pulled, now.Add(-time.Second), now, false, false); err != nil || !applied {
 		t.Fatalf("pull ingest: applied=%v err=%v", applied, err)
 	}
 
@@ -633,4 +851,178 @@ func TestPullIngestDoesNotConsumeCpuIntersection(t *testing.T) {
 	if got := heartbeatWithConfig(t, registry, "node-b", "cluster-1", "svc-b", cfg); got == "" {
 		t.Fatal("pull consumed the one-shot CPU intersection; node-b never receives it")
 	}
+}
+
+func TestHeartbeatRequestsCpuConfigAndRecoversAfterSchedulerRestart(t *testing.T) {
+	cfgA, cfgB := leftAndRightCpuConfigs()
+	want := intersectionOfAll(t, cfgA, cfgB)
+	registry := NewAtomicNodeRegistry([]Node{
+		{ID: "node-a", Endpoint: "http://node-a"},
+		{ID: "node-b", Endpoint: "http://node-b"},
+	}, 30*time.Second)
+
+	// A cold scheduler has no observed records: existing runtimes heartbeat
+	// without a host config until asked for it.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != "" || !requested {
+		t.Fatalf("node-a cold heartbeat: got intersection=%q requested=%v, want empty and requested", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-b", "cluster-1", "svc-b", ""); got != "" || !requested {
+		t.Fatalf("node-b cold heartbeat: got intersection=%q requested=%v, want empty and requested", got, requested)
+	}
+	if _, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); !requested {
+		t.Fatal("missing host config must keep being requested until reported")
+	}
+
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", cfgA); got != "" || requested {
+		t.Fatalf("node-a config heartbeat: got intersection=%q requested=%v, want empty and not requested", got, requested)
+	}
+	// Node-b has not reported yet, so the intersection is still withheld.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-b", "cluster-1", "svc-b", cfgB); got != want || requested {
+		t.Fatalf("node-b config heartbeat: got intersection=%q requested=%v, want %q and not requested", got, requested, want)
+	}
+	// Node-a receives the intersection on its next regular heartbeat without
+	// re-sending its CPU config.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != want || requested {
+		t.Fatalf("node-a delivery heartbeat: got intersection=%q requested=%v, want %q and not requested", got, requested, want)
+	}
+	// Steady-state heartbeats neither re-request CPU config nor redeliver.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != "" || requested {
+		t.Fatalf("node-a steady heartbeat: got intersection=%q requested=%v, want empty and not requested", got, requested)
+	}
+}
+
+func TestLateJoinerRequestsCpuConfigAndRefreshesIntersection(t *testing.T) {
+	cfgA, cfgB := leftAndRightCpuConfigs()
+	cfgC := buildConfig(nil, []cpuidModifier{{
+		Leaf: "0x1", Subleaf: "0x0", Flags: 0,
+		Modifiers: []registerMod{{Register: "eax", Bitmap: bm32(0b0101)}},
+	}}, nil)
+	initial := intersectionOfAll(t, cfgA, cfgB)
+	refreshed := intersectionOfAll(t, cfgA, cfgB, cfgC)
+	if refreshed == initial {
+		t.Fatal("late-joiner fixture must change the cluster intersection")
+	}
+	registry := NewAtomicNodeRegistry([]Node{
+		{ID: "node-a", Endpoint: "http://node-a"},
+		{ID: "node-b", Endpoint: "http://node-b"},
+		{ID: "node-c", Endpoint: "http://node-c"},
+	}, 30*time.Second)
+
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", cfgA); got == "" || requested {
+		t.Fatalf("node-a config heartbeat: got=%q requested=%v, want non-empty intersection", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-b", "cluster-1", "svc-b", cfgB); got != initial || requested {
+		t.Fatalf("node-b config heartbeat: got=%q requested=%v", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != initial || requested {
+		t.Fatalf("node-a initial delivery: got=%q requested=%v", got, requested)
+	}
+
+	// A late joiner with no host config invalidates the cached intersection
+	// and is asked for its config.
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-c", "cluster-1", "svc-c", ""); got != "" || !requested {
+		t.Fatalf("node-c cold heartbeat: got=%q requested=%v, want empty and requested", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != "" || requested {
+		t.Fatalf("node-a while node-c missing: got=%q requested=%v, want empty and not requested", got, requested)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-c", "cluster-1", "svc-c", cfgC); got != refreshed || requested {
+		t.Fatalf("node-c config heartbeat: got=%q requested=%v, want %q", got, requested, refreshed)
+	}
+	if got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", ""); got != refreshed || requested {
+		t.Fatalf("node-a refreshed delivery: got=%q requested=%v, want %q", got, requested, refreshed)
+	}
+}
+
+func TestSnapshotPullDoesNotSatisfyHostCpuConfigReceipt(t *testing.T) {
+	cfgA, cfgB := leftAndRightCpuConfigs()
+	stale := intersectionOfAll(t, cfgA, cfgB)
+	registry := NewAtomicNodeRegistry(
+		[]Node{{ID: "node-a", Endpoint: "http://node-a"}}, 30*time.Second)
+
+	// A pulled admin snapshot reports the last cluster intersection, not the
+	// node's own host CPU configuration. It may bootstrap the intersection,
+	// but the next real heartbeat must still ask for the host config.
+	pulled := &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: stale},
+	}
+	now := time.Unix(50, 0)
+	pullCPU, requested, applied, err := ingestValues(registry, pulled, now.Add(-time.Second), now, false, false)
+	if err != nil || !applied {
+		t.Fatalf("pull ingest: applied=%v err=%v", applied, err)
+	}
+	if pullCPU != "" || requested {
+		t.Fatalf("pull ingest: cpuConfig=%q requested=%v, want both false", pullCPU, requested)
+	}
+
+	got, requested := heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", "")
+	if !requested {
+		t.Fatal("heartbeat after snapshot pull must request the node's host CPU config")
+	}
+	if got != stale {
+		t.Fatalf("snapshot bootstrap intersection delivery: got=%q want %q", got, stale)
+	}
+
+	// The next heartbeat carries the host config; the stale snapshot-derived
+	// intersection is replaced with the real single-node host config.
+	got, requested = heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", cfgA)
+	if got != cfgA || requested {
+		t.Fatalf("host config heartbeat: got=%q requested=%v, want %q and not requested", got, requested, cfgA)
+	}
+
+	// A later pull carries the cached intersection again; it must not erase
+	// the host config already learned for this service instance.
+	laterPull := &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: stale},
+	}
+	pullAt := time.Unix(150, 0)
+	if _, _, applied, err := ingestValues(registry, laterPull, pullAt.Add(-time.Second), pullAt, false, false); err != nil || !applied {
+		t.Fatalf("later pull ingest: applied=%v err=%v", applied, err)
+	}
+	observed, ok := registry.GetObserved("node-a", "cluster-1", pullAt)
+	observedConfig := ""
+	if observed != nil {
+		observedConfig = observed.GetMachineInfo().GetCpuConfigJson()
+	}
+	if !ok || observedConfig != cfgA {
+		t.Fatalf("later pull replaced host CPU config: ok=%v config=%q, want %q", ok, observedConfig, cfgA)
+	}
+	if err := registry.UnregisterObserved("node-a", "svc-a"); err != nil {
+		t.Fatalf("unregister node-a: %v", err)
+	}
+	// Sanity check: the unregister resets receipt tracking by asking again
+	// when the same instance reports without a host config.
+	got, requested = heartbeatWithConfigAndRequest(t, registry, "node-a", "cluster-1", "svc-a", "")
+	if got != "" || !requested {
+		t.Fatalf("after unregister heartbeat: got=%q requested=%v, want empty and requested", got, requested)
+	}
+}
+
+func TestDeferredIntersectionDeliveryStillRequestsHostCpuConfig(t *testing.T) {
+	registry := NewAtomicNodeRegistry(
+		[]Node{{ID: "node-a", Endpoint: "http://node-a"}}, 30*time.Second)
+	req := &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+	}
+	now := time.Unix(200, 0)
+	cpuConfigJSON, requested, applied, err := ingestValues(registry, req, now, now, false, true)
+	if err != nil || !applied {
+		t.Fatalf("heartbeat ingest: applied=%v err=%v", applied, err)
+	}
+	if cpuConfigJSON != "" || !requested {
+		t.Fatalf("deferred-delivery heartbeat: cpuConfig=%q requested=%v, want empty and requested", cpuConfigJSON, requested)
+	}
+}
+
+func ingestValues(registry *AtomicNodeRegistry, req *schedulerv1.HeartbeatRequest, fetchedAt, now time.Time, deliverIntersection, isHeartbeat bool) (string, bool, bool, error) {
+	_, cpuConfigJSON, requestCPUConfig, applied, err := registry.Ingest(req, fetchedAt, now, deliverIntersection, isHeartbeat)
+	return cpuConfigJSON, requestCPUConfig, applied, err
 }

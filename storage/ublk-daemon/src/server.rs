@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use overlaybd::backend::local::LocalFile;
 use overlaybd::config::{
@@ -38,13 +37,7 @@ use crate::protocol::{
 };
 use crate::runtime::{self, MaterializeOverlaybdRuntimeRequest};
 
-// ── Managed device wrapper ──────────────────────────────────────────────────
-
-struct ManagedDevice {
-    dev: UVMUblkDev<OverlaybdTarget>,
-    image_config: PathBuf,
-    image: Arc<ImageFile>,
-}
+// ── Pack recording handle ───────────────────────────────────────────────────
 
 /// Tracks one startup pack recording attached to a device.
 struct PackRecordingHandle {
@@ -71,23 +64,106 @@ struct PooledDevice {
 
 // ── Active device tracking ──────────────────────────────────────────────────
 
-/// Tracks an active exclusive-mode device (rootfs, snapshot resume).
-struct ActiveExclusive {
-    dev: UVMUblkDev<OverlaybdTarget>,
-    image_config: PathBuf,
-    image: Arc<ImageFile>,
-}
-
-/// Tracks an active shared-mode device (memory snapshot, refcounted).
-struct ActiveShared {
-    dev: UVMUblkDev<OverlaybdTarget>,
-    image_config: PathBuf,
-    image: Arc<ImageFile>,
-    refcount: usize,
-}
-
-/// Canonical key for shared-mode devices: (image_config, global_config, upper access).
 type SharedKey = (PathBuf, PathBuf, bool);
+type ActiveDevicesLock = std::sync::Mutex<ActiveDevices>;
+
+async fn shared_key(image_config: &Path, global_config: &Path, read_only_upper: bool) -> SharedKey {
+    let (image, global) = tokio::join!(
+        tokio::fs::canonicalize(image_config),
+        tokio::fs::canonicalize(global_config),
+    );
+    (
+        image.unwrap_or_else(|_| image_config.to_path_buf()),
+        global.unwrap_or_else(|_| global_config.to_path_buf()),
+        read_only_upper,
+    )
+}
+
+enum ActiveRole {
+    /// Deleted directly (`CreateOverlaybd`, or `Exclusive` without a warm pool).
+    Unpooled,
+    PooledExclusive,
+    PooledShared {
+        key: SharedKey,
+        refcount: usize,
+    },
+}
+
+enum PooledRelease {
+    Decremented(usize),
+    Removed(Box<ActiveDevice>),
+}
+
+struct ActiveDevice {
+    dev: UVMUblkDev<OverlaybdTarget>,
+    image_config: PathBuf,
+    image: Arc<ImageFile>,
+    role: ActiveRole,
+}
+
+#[derive(Default)]
+struct ActiveDevices {
+    by_id: HashMap<u32, ActiveDevice>,
+    shared: HashMap<SharedKey, u32>,
+}
+
+impl ActiveDevices {
+    fn insert(&mut self, device: ActiveDevice) {
+        let dev_id = device.dev.dev_id();
+        if let ActiveRole::PooledShared { key, .. } = &device.role {
+            self.shared.insert(key.clone(), dev_id);
+        }
+        self.by_id.insert(dev_id, device);
+    }
+
+    fn acquire_shared(&mut self, key: &SharedKey) -> Option<(u32, PathBuf, PathBuf, usize)> {
+        let dev_id = *self.shared.get(key)?;
+        let device = self
+            .by_id
+            .get_mut(&dev_id)
+            .expect("shared index references missing active device");
+        let ActiveRole::PooledShared { refcount, .. } = &mut device.role else {
+            unreachable!("shared index references non-shared active device");
+        };
+        *refcount += 1;
+        Some((
+            dev_id,
+            device.dev.device_path(),
+            device.image_config.clone(),
+            *refcount,
+        ))
+    }
+
+    fn release_pooled(&mut self, dev_id: u32) -> Option<PooledRelease> {
+        match &mut self.by_id.get_mut(&dev_id)?.role {
+            ActiveRole::Unpooled => return None,
+            ActiveRole::PooledExclusive => {}
+            ActiveRole::PooledShared { key, refcount } => {
+                *refcount = refcount.saturating_sub(1);
+                if *refcount > 0 {
+                    return Some(PooledRelease::Decremented(*refcount));
+                }
+                if self.shared.get(key) == Some(&dev_id) {
+                    self.shared.remove(key);
+                }
+            }
+        }
+        Some(PooledRelease::Removed(Box::new(
+            self.by_id.remove(&dev_id).expect("checked active device"),
+        )))
+    }
+
+    fn unpooled(&self, dev_id: u32) -> Option<&ActiveDevice> {
+        self.by_id
+            .get(&dev_id)
+            .filter(|d| matches!(d.role, ActiveRole::Unpooled))
+    }
+
+    fn remove_unpooled(&mut self, dev_id: u32) -> Option<ActiveDevice> {
+        self.unpooled(dev_id)?;
+        self.by_id.remove(&dev_id)
+    }
+}
 
 // ── Lazy ImageService cache ─────────────────────────────────────────────────
 
@@ -184,17 +260,14 @@ impl ImageServiceCache {
 
 // ── Pool state ──────────────────────────────────────────────────────────────
 
+/// Maximum number of concurrent `BLKFLSBUF` page-cache flushes across released
+/// pool devices. Bounds blocking-pool usage and writeback bursts without
+/// stalling unrelated releases behind a handful of slow devices.
+const PAGE_CACHE_FLUSH_CONCURRENCY: usize = 16;
+
 struct PoolState {
     /// Idle warm devices ready for reuse.
     idle: WarmPool<PooledDevice>,
-    /// Active exclusive-mode devices (rootfs, snapshot resume).
-    active_exclusive: DashMap<u32, ActiveExclusive>,
-    /// Active shared-mode devices (memory snapshot, refcounted).
-    active_shared: DashMap<SharedKey, ActiveShared>,
-    /// Reverse index for shared devices so release/update/restack do not scan
-    /// `active_shared` with `iter_mut`, which can deadlock under concurrent
-    /// release requests.
-    shared_by_dev_id: DashMap<u32, SharedKey>,
     /// Coalesces asynchronous pool refill work so concurrent acquire/release
     /// requests do not all synchronously create replacement ublk devices.
     refill_inflight: AtomicBool,
@@ -212,6 +285,9 @@ struct PoolState {
     image_service: ImageService,
     /// Directory holding placeholder sparse files (daemon-owned, not the cache).
     placeholder_dir: PathBuf,
+    /// Bounds concurrent `BLKFLSBUF` flushes for devices being returned to the
+    /// idle pool so release bursts cannot exhaust the shared blocking pool.
+    flush_permits: Arc<Semaphore>,
 }
 
 impl PoolState {
@@ -223,9 +299,6 @@ impl PoolState {
     ) -> Self {
         Self {
             idle: WarmPool::new(config.clone()),
-            active_exclusive: DashMap::new(),
-            active_shared: DashMap::new(),
-            shared_by_dev_id: DashMap::new(),
             refill_inflight: AtomicBool::new(false),
             config,
             features,
@@ -233,6 +306,7 @@ impl PoolState {
             placeholders: Mutex::new(HashMap::new()),
             image_service,
             placeholder_dir,
+            flush_permits: Arc::new(Semaphore::new(PAGE_CACHE_FLUSH_CONCURRENCY)),
         }
     }
 
@@ -305,7 +379,7 @@ pub struct UblkDaemonServer {
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_service_cache: Arc<ImageServiceCache>,
     default_image_service: ImageService,
-    devices: Arc<DashMap<u32, ManagedDevice>>,
+    devices: Arc<ActiveDevicesLock>,
     pool_state: Option<Arc<PoolState>>,
     resize_tool: Option<ResizeToolSpec>,
     resize_global_config: PathBuf,
@@ -382,7 +456,7 @@ impl UblkDaemonServer {
             ctrl_ring,
             image_service_cache: Arc::new(cache),
             default_image_service,
-            devices: Arc::new(DashMap::new()),
+            devices: Arc::new(ActiveDevicesLock::default()),
             pool_state: None,
             resize_tool: None,
             resize_global_config,
@@ -493,10 +567,10 @@ impl UblkDaemonServer {
         signal_ready()?;
 
         // Note: spawned connection handlers may outlive the accept loop when
-        // shutdown fires. This is acceptable — DashMap operations are individually
-        // atomic, so a concurrent handle_delete and stop_all_devices on the same
-        // device ID will race on `devices.remove()`, and only one will get the
-        // device while the other silently skips it. No data corruption is possible.
+        // shutdown fires. This is acceptable — active-device updates are
+        // synchronized, so a concurrent delete/release and stop_all_devices on
+        // the same device ID will race to remove the entry, and only one will
+        // get the device while the other skips it.
         loop {
             tokio::select! {
                 accept = listener.accept() => {
@@ -585,23 +659,14 @@ impl UblkDaemonServer {
     async fn detach_all_devices(&self) {
         self.abort_all_pack_recordings().await;
 
-        let mut images: Vec<(u32, Arc<ImageFile>)> = self
+        let images: Vec<(u32, Arc<ImageFile>)> = self
             .devices
+            .lock()
+            .unwrap()
+            .by_id
             .iter()
-            .map(|entry| (*entry.key(), Arc::clone(&entry.image)))
+            .map(|(&dev_id, device)| (dev_id, Arc::clone(&device.image)))
             .collect();
-        if let Some(pool) = &self.pool_state {
-            images.extend(
-                pool.active_exclusive
-                    .iter()
-                    .map(|entry| (*entry.key(), Arc::clone(&entry.image))),
-            );
-            images.extend(
-                pool.active_shared
-                    .iter()
-                    .map(|entry| (entry.dev.dev_id(), Arc::clone(&entry.image))),
-            );
-        }
         for (dev_id, image) in images {
             if let Err(err) = image.sync().await {
                 tracing::warn!(dev_id, error = %format!("{err:#}"), "failed to flush image before detach");
@@ -624,61 +689,22 @@ impl UblkDaemonServer {
         let permits = Arc::new(Semaphore::new(SHUTDOWN_STOP_CONCURRENCY));
         let mut stops = JoinSet::new();
 
-        let dev_ids: Vec<u32> = self.devices.iter().map(|r| *r.key()).collect();
-        for dev_id in dev_ids {
-            if let Some((_, mut device)) = self.devices.remove(&dev_id) {
-                let ctrl_ring = self.ctrl_ring.clone();
-                let permits = Arc::clone(&permits);
-                stops.spawn(async move {
-                    let _permit = permits.acquire_owned().await;
-                    tracing::info!(dev_id, "stopping device during shutdown");
-                    quiesce_managed_device(&mut device).await;
-                    // ManagedDevice holds an open fd to the ublk char dev.
-                    // Must drop it before delete_dev, or the DEL_DEV ioctl will block.
-                    drop(device);
-                    if let Err(err) = delete_dev(ctrl_ring, dev_id).await {
-                        tracing::warn!(dev_id, ?err, "failed to stop device during shutdown");
-                    }
-                });
-            }
-        }
+        let table = std::mem::take(&mut *self.devices.lock().unwrap());
+        let idle = self
+            .pool_state
+            .as_ref()
+            .map(|pool| pool.idle.drain_all())
+            .into_iter()
+            .flatten()
+            .map(|pooled| pooled.dev);
 
-        if let Some(pool) = &self.pool_state {
-            let mut pooled_devs = Vec::new();
-
-            let exclusive_ids: Vec<u32> = pool
-                .active_exclusive
-                .iter()
-                .map(|entry| *entry.key())
-                .collect();
-            for dev_id in exclusive_ids {
-                if let Some((_, active)) = pool.active_exclusive.remove(&dev_id) {
-                    pooled_devs.push(active.dev);
-                }
-            }
-
-            let shared_keys: Vec<SharedKey> = pool
-                .active_shared
-                .iter()
-                .map(|entry| entry.key().clone())
-                .collect();
-            for key in shared_keys {
-                if let Some((_, active)) = pool.active_shared.remove(&key) {
-                    pool.shared_by_dev_id.remove(&active.dev.dev_id());
-                    pooled_devs.push(active.dev);
-                }
-            }
-
-            pooled_devs.extend(pool.idle.drain_all().into_iter().map(|pooled| pooled.dev));
-
-            for dev in pooled_devs {
-                let ctrl_ring = self.ctrl_ring.clone();
-                let permits = Arc::clone(&permits);
-                stops.spawn(async move {
-                    let _permit = permits.acquire_owned().await;
-                    stop_overlaybd_device(ctrl_ring, dev).await;
-                });
-            }
+        for dev in table.by_id.into_values().map(|d| d.dev).chain(idle) {
+            let ctrl_ring = self.ctrl_ring.clone();
+            let permits = Arc::clone(&permits);
+            stops.spawn(async move {
+                let _permit = permits.acquire_owned().await;
+                stop_overlaybd_device(ctrl_ring, dev).await;
+            });
         }
 
         while let Some(result) = stops.join_next().await {
@@ -694,7 +720,7 @@ impl UblkDaemonServer {
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: tokio::net::UnixStream,
-    devices: Arc<DashMap<u32, ManagedDevice>>,
+    devices: Arc<ActiveDevicesLock>,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_service_cache: Arc<ImageServiceCache>,
     pool_state: Option<Arc<PoolState>>,
@@ -775,7 +801,6 @@ async fn handle_connection(
         } => {
             handle_snapshot_device(
                 &devices,
-                &pool_state,
                 &image_service_cache,
                 dev_id,
                 compact_from,
@@ -829,7 +854,7 @@ async fn handle_connection(
             result
         }
         DaemonRequest::FlushForCheckpoint { dev_id } => {
-            handle_flush_for_checkpoint(&devices, &pool_state, &image_service_cache, dev_id).await
+            handle_flush_for_checkpoint(&devices, &image_service_cache, dev_id).await
         }
         DaemonRequest::GetFeatures => handle_get_features(&pool_state),
         DaemonRequest::NotifySandboxReady { device_key } => {
@@ -899,6 +924,7 @@ async fn handle_connection(
             access_mode,
             read_only_upper,
         } => acquire_overlaybd(
+            &devices,
             &pool_state,
             ctrl_ring.clone(),
             &image_service_cache,
@@ -917,7 +943,7 @@ async fn handle_connection(
             },
         ),
         DaemonRequest::ReleaseOverlaybd { dev_id } => {
-            handle_release_overlaybd(&pool_state, ctrl_ring.clone(), dev_id).await
+            handle_release_overlaybd(&devices, &pool_state, ctrl_ring.clone(), dev_id).await
         }
         DaemonRequest::Shutdown => {
             shutdown.notify_one();
@@ -931,7 +957,7 @@ async fn handle_connection(
         DaemonRequest::Recover { devices: specs } => {
             handle_recover(
                 Arc::clone(&devices),
-                pool_state.clone(),
+                pool_state.is_some(),
                 ctrl_ring,
                 Arc::clone(&image_service_cache),
                 specs,
@@ -981,7 +1007,7 @@ async fn handle_connection(
         | DaemonResponse::OverlaybdRuntimeDeviceCreated { .. }
             if pool_state.is_some() =>
         {
-            handle_release_overlaybd(&pool_state, rollback_ring, dev_id).await
+            handle_release_overlaybd(&devices, &pool_state, rollback_ring, dev_id).await
         }
         _ => handle_delete(&devices, rollback_ring, &pack_recordings, dev_id).await,
     };
@@ -1032,7 +1058,7 @@ async fn deliver_device_handoff(
 async fn handle_create_overlaybd_runtime_device(
     request: MaterializeOverlaybdRuntimeRequest<'_>,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
-    devices: &DashMap<u32, ManagedDevice>,
+    devices: &ActiveDevicesLock,
     pool_state: &Option<Arc<PoolState>>,
     new_device: NewDeviceOptions,
 ) -> Result<DaemonResponse> {
@@ -1072,11 +1098,13 @@ async fn handle_create_overlaybd_runtime_device(
                 runtime.actual_virtual_size,
                 runtime.runtime_image_config_path.display()
             );
-            acquire_exclusive(
+            acquire_pooled(
+                devices,
                 Arc::clone(pool),
                 ctrl_ring,
                 &runtime.runtime_image_config_path,
                 image,
+                None,
             )
             .await
             .map(|(id, path, _)| (id, path))
@@ -1119,7 +1147,7 @@ async fn handle_create_overlaybd_runtime_device(
 }
 
 async fn handle_create_raw_overlaybd(
-    devices: &DashMap<u32, ManagedDevice>,
+    devices: &ActiveDevicesLock,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_service_cache: &ImageServiceCache,
     image_config: &Path,
@@ -1166,53 +1194,21 @@ async fn open_overlaybd_image(
 }
 
 async fn create_overlaybd_device(
-    devices: &DashMap<u32, ManagedDevice>,
+    devices: &ActiveDevicesLock,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_config: &Path,
     image: Arc<ImageFile>,
     new_device: NewDeviceOptions,
 ) -> Result<(u32, PathBuf)> {
-    let image_config_path = image_config.to_path_buf();
-    let discard_supported = !image.is_read_only().await;
-
-    let target = OverlaybdTarget::from_opened_image(
-        image_config_path,
-        Arc::clone(&image),
-        discard_supported,
-    )
-    .context("create overlaybd target")?;
-
-    let ctrl = new_device
-        .ctrl_builder()
-        .build(ctrl_ring.clone())
-        .context("build ublk ctrl")?;
-
-    let mut dev = UVMUblkDevBuilder::new(ctrl)
-        .set_target(target)
-        .build()
-        .await
-        .context("build ublk dev")?;
-
+    let dev = create_new_device(ctrl_ring, image_config, &image, new_device).await?;
     let dev_id = dev.dev_id();
-    if let Err(err) = dev.start().await.context("start ublk dev") {
-        cleanup_failed_ublk_start(ctrl_ring.clone(), dev).await;
-        return Err(err);
-    }
-
-    if let Err(err) = wait_for_ublk_dev_readable(dev_id).await {
-        cleanup_failed_ublk_start(ctrl_ring.clone(), dev).await;
-        return Err(err);
-    }
-
-    let device_path = dev.device_path().to_path_buf();
-    devices.insert(
-        dev_id,
-        ManagedDevice {
-            dev,
-            image_config: image_config.to_path_buf(),
-            image: Arc::clone(&image),
-        },
-    );
+    let device_path = dev.device_path();
+    devices.lock().unwrap().insert(ActiveDevice {
+        dev,
+        image_config: image_config.to_path_buf(),
+        image,
+        role: ActiveRole::Unpooled,
+    });
     tracing::info!(
         dev_id,
         path = %device_path.display(),
@@ -1222,7 +1218,7 @@ async fn create_overlaybd_device(
 }
 
 async fn handle_delete(
-    devices: &DashMap<u32, ManagedDevice>,
+    devices: &ActiveDevicesLock,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     pack_recordings: &DashMap<u32, Arc<PackRecordingHandle>>,
     dev_id: u32,
@@ -1233,13 +1229,14 @@ async fn handle_delete(
         abort_pack_recording_handle(&handle).await;
     }
 
-    let Some((_, mut device)) = devices.remove(&dev_id) else {
+    let removed = devices.lock().unwrap().remove_unpooled(dev_id);
+    let Some(mut device) = removed else {
         bail!("device {dev_id} not found");
     };
 
-    quiesce_managed_device(&mut device).await;
-    // ManagedDevice contains a open fd to the ublk char dev.
-    // We need to drop it first, or else, the DEL_DEV command will stuck
+    quiesce_ublk_device(&mut device.dev).await;
+    // ActiveDevice holds an open fd to the ublk char dev.
+    // Must drop it before delete_dev, or the DEL_DEV ioctl will block.
     drop(device);
     tracing::info!(dev_id, "deleting device");
     delete_dev(ctrl_ring, dev_id)
@@ -1248,10 +1245,6 @@ async fn handle_delete(
     tracing::info!(dev_id, "device deleted");
 
     Ok(DaemonResponse::Deleted)
-}
-
-async fn quiesce_managed_device(device: &mut ManagedDevice) {
-    quiesce_ublk_device(&mut device.dev).await;
 }
 
 // ── Startup pack recording ──────────────────────────────────────────────────
@@ -1269,7 +1262,7 @@ struct PackRecordingParams {
 }
 
 async fn handle_start_pack_recording(
-    devices: &DashMap<u32, ManagedDevice>,
+    devices: &ActiveDevicesLock,
     pack_recordings: &DashMap<u32, Arc<PackRecordingHandle>>,
     dev_id: u32,
     params: PackRecordingParams,
@@ -1319,13 +1312,15 @@ async fn handle_start_pack_recording(
         });
     }
 
-    let Some(device) = devices.get(&dev_id) else {
-        return Ok(DaemonResponse::InvalidRequest {
-            message: format!("device {dev_id} not found"),
-        });
+    let (target, image) = {
+        let active = devices.lock().unwrap();
+        let Some(device) = active.unpooled(dev_id) else {
+            return Ok(DaemonResponse::InvalidRequest {
+                message: format!("device {dev_id} not found"),
+            });
+        };
+        (Arc::clone(device.dev.target()), Arc::clone(&device.image))
     };
-    let (target, image) = (Arc::clone(device.dev.target()), Arc::clone(&device.image));
-    drop(device);
 
     let mem_virtual_size = image.size_bytes();
     let max_pages =
@@ -1451,15 +1446,20 @@ async fn abort_pack_recording_handle(handle: &PackRecordingHandle) {
 }
 
 async fn handle_abort_pack_recording(
-    devices: &DashMap<u32, ManagedDevice>,
+    devices: &ActiveDevicesLock,
     pack_recordings: &DashMap<u32, Arc<PackRecordingHandle>>,
     dev_id: u32,
 ) -> Result<DaemonResponse> {
     let Some((_, handle)) = pack_recordings.remove(&dev_id) else {
         return Ok(DaemonResponse::Ok);
     };
-    if let Some(device) = devices.get(&dev_id) {
-        device.dev.target().set_recorder(None);
+    let target = devices
+        .lock()
+        .unwrap()
+        .unpooled(dev_id)
+        .map(|d| Arc::clone(d.dev.target()));
+    if let Some(target) = target {
+        target.set_recorder(None);
     }
     abort_pack_recording_handle(&handle).await;
     Ok(DaemonResponse::Ok)
@@ -1624,27 +1624,24 @@ async fn stop_overlaybd_device(
     mut dev: UVMUblkDev<OverlaybdTarget>,
 ) {
     let dev_id = dev.dev_id();
-    tracing::info!(dev_id, "stopping pooled overlaybd device during shutdown");
+    tracing::info!(dev_id, "stopping overlaybd device");
     quiesce_ublk_device(&mut dev).await;
+    // UVMUblkDev holds an open fd to the ublk char dev; drop it before
+    // delete_dev, or the DEL_DEV ioctl will block.
     drop(dev);
     if let Err(err) = delete_dev(ctrl_ring, dev_id).await {
-        tracing::warn!(
-            dev_id,
-            ?err,
-            "failed to stop pooled overlaybd device during shutdown"
-        );
+        tracing::warn!(dev_id, ?err, "failed to stop overlaybd device");
     }
 }
 
 async fn handle_snapshot_device(
-    devices: &DashMap<u32, ManagedDevice>,
-    pool_state: &Option<Arc<PoolState>>,
+    devices: &ActiveDevicesLock,
     image_service_cache: &ImageServiceCache,
     dev_id: u32,
     compact_from: Option<usize>,
     compute_compaction_digest: bool,
 ) -> Result<DaemonResponse> {
-    let (image, image_config) = find_overlaybd_image(devices, pool_state, dev_id, "snapshot")?;
+    let (image, image_config) = find_overlaybd_image(devices, dev_id, "snapshot")?;
 
     tracing::info!(dev_id, "creating overlaybd device snapshot");
 
@@ -1731,8 +1728,8 @@ const UBLK_CHAR_CLASS_DIR: &str = "/sys/class/ublk-char";
 const UBLK_S_DEV_LIVE: u16 = 1;
 
 async fn handle_recover(
-    devices: Arc<DashMap<u32, ManagedDevice>>,
-    pool_state: Option<Arc<PoolState>>,
+    devices: Arc<ActiveDevicesLock>,
+    pool_enabled: bool,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_service_cache: Arc<ImageServiceCache>,
     specs: Vec<DeviceSpec>,
@@ -1750,7 +1747,6 @@ async fn handle_recover(
     let mut recoveries = JoinSet::new();
     for spec in specs {
         let devices = Arc::clone(&devices);
-        let pool_state = pool_state.clone();
         let ctrl_ring = ctrl_ring.clone();
         let image_service_cache = Arc::clone(&image_service_cache);
         let permits = Arc::clone(&permits);
@@ -1759,7 +1755,7 @@ async fn handle_recover(
             let dev_id = spec.dev_id;
             let result = recover_device(
                 &devices,
-                pool_state.as_deref(),
+                pool_enabled,
                 ctrl_ring,
                 &image_service_cache,
                 spec,
@@ -1809,8 +1805,8 @@ async fn handle_recover(
 /// deletion runs in the background: DEL_DEV waits until every opener, such
 /// as a guest, closes the device, which must not hold up the recovery.
 async fn recover_device(
-    devices: &DashMap<u32, ManagedDevice>,
-    pool_state: Option<&PoolState>,
+    devices: &ActiveDevicesLock,
+    pool_enabled: bool,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_service_cache: &ImageServiceCache,
     spec: DeviceSpec,
@@ -1820,7 +1816,7 @@ async fn recover_device(
     // A stale spec may name an id the kernel gave to another instance's
     // device; fail it without touching that device.
     ensure_owned(&ctrl_ring, dev_id, owner_tag).await?;
-    let opened = if matches!(spec.role, DeviceRole::Shared { .. }) && pool_state.is_none() {
+    let opened = if matches!(spec.role, DeviceRole::Shared { .. }) && !pool_enabled {
         Err(anyhow::anyhow!(
             "shared device {dev_id} needs the warm pool, which is disabled"
         ))
@@ -1842,11 +1838,6 @@ async fn recover_device(
             return Err(err);
         }
     };
-    if let Err(err) = dev.resume().await {
-        tokio::spawn(cleanup_failed_ublk_start(ctrl_ring, dev));
-        return Err(err);
-    }
-
     let DeviceSpec {
         image_config,
         global_config,
@@ -1854,43 +1845,27 @@ async fn recover_device(
         role,
         ..
     } = spec;
-    match (role, pool_state) {
-        (DeviceRole::Exclusive, Some(pool)) => {
-            pool.active_exclusive.insert(
-                dev_id,
-                ActiveExclusive {
-                    dev,
-                    image_config,
-                    image,
-                },
-            );
-        }
-        (DeviceRole::Shared { refcount }, Some(pool)) => {
-            let key = (image_config.clone(), global_config, read_only_upper);
-            pool.shared_by_dev_id.insert(dev_id, key.clone());
-            pool.active_shared.insert(
-                key,
-                ActiveShared {
-                    dev,
-                    image_config,
-                    image,
-                    refcount,
-                },
-            );
-        }
-        // Without a pool, runtime devices live in `devices` too; shared specs
+    let role = match role {
+        DeviceRole::Exclusive if pool_enabled => ActiveRole::PooledExclusive,
+        DeviceRole::Shared { refcount } => ActiveRole::PooledShared {
+            key: shared_key(&image_config, &global_config, read_only_upper).await,
+            refcount,
+        },
+        // Without a pool, runtime devices are deleted directly; shared specs
         // were rejected above.
-        (DeviceRole::Raw | DeviceRole::Exclusive | DeviceRole::Shared { .. }, _) => {
-            devices.insert(
-                dev_id,
-                ManagedDevice {
-                    dev,
-                    image_config,
-                    image,
-                },
-            );
-        }
+        DeviceRole::Raw | DeviceRole::Exclusive => ActiveRole::Unpooled,
+    };
+    if let Err(err) = dev.resume().await {
+        tokio::spawn(cleanup_failed_ublk_start(ctrl_ring, dev));
+        return Err(err);
     }
+
+    devices.lock().unwrap().insert(ActiveDevice {
+        dev,
+        image_config,
+        image,
+        role,
+    });
     Ok(())
 }
 
@@ -2118,13 +2093,11 @@ async fn handle_compact_layers(
 }
 
 async fn handle_flush_for_checkpoint(
-    devices: &DashMap<u32, ManagedDevice>,
-    pool_state: &Option<Arc<PoolState>>,
+    devices: &ActiveDevicesLock,
     image_service_cache: &ImageServiceCache,
     dev_id: u32,
 ) -> Result<DaemonResponse> {
-    let (image, config_path) =
-        find_overlaybd_image(devices, pool_state, dev_id, "checkpoint flush")?;
+    let (image, config_path) = find_overlaybd_image(devices, dev_id, "checkpoint flush")?;
     let image_lock = image_service_cache.image_lock(&config_path);
     let _image_guard = image_lock.write().await;
     let temporary =
@@ -2139,32 +2112,15 @@ async fn handle_flush_for_checkpoint(
 }
 
 fn find_overlaybd_image(
-    devices: &DashMap<u32, ManagedDevice>,
-    pool_state: &Option<Arc<PoolState>>,
+    devices: &ActiveDevicesLock,
     dev_id: u32,
     operation: &str,
 ) -> Result<(Arc<ImageFile>, PathBuf)> {
-    if let Some(device) = devices.get(&dev_id) {
-        return Ok((Arc::clone(&device.image), device.image_config.clone()));
-    }
-
-    let Some(pool) = pool_state else {
+    let active = devices.lock().unwrap();
+    let Some(device) = active.by_id.get(&dev_id) else {
         bail!("device {dev_id} not found for {operation}");
     };
-    if let Some(active) = pool.active_exclusive.get(&dev_id) {
-        return Ok((Arc::clone(&active.image), active.image_config.clone()));
-    }
-    if let Some(shared_key) = pool.shared_by_dev_id.get(&dev_id) {
-        let key = shared_key.clone();
-        drop(shared_key);
-        let active = pool
-            .active_shared
-            .get(&key)
-            .with_context(|| format!("device {dev_id} not found for {operation}"))?;
-        return Ok((Arc::clone(&active.image), active.image_config.clone()));
-    }
-
-    bail!("device {dev_id} not found for {operation}")
+    Ok((Arc::clone(&device.image), device.image_config.clone()))
 }
 
 // ── Pool handlers ───────────────────────────────────────────────────────────
@@ -2176,6 +2132,7 @@ fn handle_get_features(pool_state: &Option<Arc<PoolState>>) -> Result<DaemonResp
 
 #[allow(clippy::too_many_arguments)]
 async fn acquire_overlaybd(
+    devices: &ActiveDevicesLock,
     pool_state: &Option<Arc<PoolState>>,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_service_cache: &ImageServiceCache,
@@ -2206,22 +2163,20 @@ async fn acquire_overlaybd(
         );
     }
 
-    match access_mode {
-        AccessMode::Exclusive => {
-            acquire_exclusive(Arc::clone(pool), ctrl_ring, image_config, image).await
-        }
-        AccessMode::Shared => {
-            acquire_shared(
-                Arc::clone(pool),
-                ctrl_ring,
-                image_config,
-                global_config,
-                read_only_upper,
-                image,
-            )
-            .await
-        }
-    }
+    let shared_key = if matches!(access_mode, AccessMode::Shared) {
+        Some(shared_key(image_config, global_config, read_only_upper).await)
+    } else {
+        None
+    };
+    acquire_pooled(
+        devices,
+        Arc::clone(pool),
+        ctrl_ring,
+        image_config,
+        image,
+        shared_key,
+    )
+    .await
 }
 
 async fn prepare_overlaybd_device(
@@ -2270,123 +2225,80 @@ async fn prepare_overlaybd_device(
     }
 }
 
-async fn acquire_exclusive(
+async fn acquire_pooled(
+    devices: &ActiveDevicesLock,
     pool: Arc<PoolState>,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     image_config: &Path,
     image: Arc<ImageFile>,
+    shared_key: Option<SharedKey>,
 ) -> Result<(u32, PathBuf, PathBuf)> {
-    let (dev, is_reused) =
-        prepare_overlaybd_device(&pool, &ctrl_ring, image_config, &image, "exclusive").await?;
-
-    let dev_id = dev.dev_id();
-    let device_path = dev.device_path().to_path_buf();
-
-    if is_reused {
-        tracing::info!(dev_id, path = %device_path.display(), "acquired exclusive overlaybd device (reused)");
+    let mode = if shared_key.is_some() {
+        "shared"
     } else {
-        tracing::info!(dev_id, path = %device_path.display(), "acquired exclusive overlaybd device (new)");
-    }
+        "exclusive"
+    };
 
-    // Move to active exclusive map.
-    if pool.config.startup_prewarm {
-        schedule_idle_pool_refill(Arc::clone(&pool), ctrl_ring, image.size_bytes());
-    }
-
-    pool.active_exclusive.insert(
-        dev_id,
-        ActiveExclusive {
-            dev,
-            image_config: image_config.to_path_buf(),
-            image,
-        },
-    );
-
-    Ok((dev_id, device_path, image_config.to_path_buf()))
-}
-
-async fn acquire_shared(
-    pool: Arc<PoolState>,
-    ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
-    image_config: &Path,
-    global_config: &Path,
-    read_only_upper: bool,
-    image: Arc<ImageFile>,
-) -> Result<(u32, PathBuf, PathBuf)> {
-    let key = (
-        std::fs::canonicalize(image_config).unwrap_or_else(|_| image_config.to_path_buf()),
-        std::fs::canonicalize(global_config).unwrap_or_else(|_| global_config.to_path_buf()),
-        read_only_upper,
-    );
-
-    // Check if already active.
-    if let Some(mut entry) = pool.active_shared.get_mut(&key) {
-        entry.refcount += 1;
-        let dev_id = entry.dev.dev_id();
-        let device_path = entry.dev.device_path().to_path_buf();
-        tracing::info!(
-            dev_id,
-            refcount = entry.refcount,
-            "reusing shared overlaybd device"
-        );
-        return Ok((dev_id, device_path, entry.image_config.clone()));
-    }
-
-    let (dev, is_reused) =
-        prepare_overlaybd_device(&pool, &ctrl_ring, image_config, &image, "shared").await?;
-
-    let dev_id = dev.dev_id();
-    let device_path = dev.device_path().to_path_buf();
-
-    if is_reused {
-        tracing::info!(dev_id, path = %device_path.display(), "acquired shared overlaybd device (reused)");
-    } else {
-        tracing::info!(dev_id, path = %device_path.display(), "acquired shared overlaybd device (new)");
-    }
-
-    // Capture the size before `image` is moved into the active map; refill only
-    // needs it to build a same-size placeholder.
-    let refill_virtual_size = image.size_bytes();
-
-    match pool.active_shared.entry(key.clone()) {
-        Entry::Occupied(mut entry) => {
-            let active = entry.get_mut();
-            active.refcount += 1;
-            let existing_dev_id = active.dev.dev_id();
-            let existing_path = active.dev.device_path().to_path_buf();
-            let existing_config = active.image_config.clone();
-            let refcount = active.refcount;
-            drop(entry);
-
-            // Do not idle a redundant business-image device.
-            drop(image);
-            stop_overlaybd_device(ctrl_ring, dev).await;
-            tracing::info!(
-                dev_id = existing_dev_id,
-                refcount,
-                "concurrent shared overlaybd acquire reused existing device"
-            );
-            return Ok((existing_dev_id, existing_path, existing_config));
+    if let Some(key) = &shared_key {
+        let hit = devices.lock().unwrap().acquire_shared(key);
+        if let Some((dev_id, device_path, config_path, refcount)) = hit {
+            tracing::info!(dev_id, refcount, "reusing shared overlaybd device");
+            return Ok((dev_id, device_path, config_path));
         }
-        Entry::Vacant(entry) => {
-            pool.shared_by_dev_id.insert(dev_id, key);
-            entry.insert(ActiveShared {
+    }
+
+    let (dev, is_reused) =
+        prepare_overlaybd_device(&pool, &ctrl_ring, image_config, &image, mode).await?;
+
+    let dev_id = dev.dev_id();
+    let device_path = dev.device_path();
+    let source = if is_reused { "reused" } else { "new" };
+    tracing::info!(
+        dev_id,
+        path = %device_path.display(),
+        "acquired {mode} overlaybd device ({source})"
+    );
+
+    let refill_virtual_size = image.size_bytes();
+    let (existing_id, existing_path, existing_config, refcount) = {
+        let mut active = devices.lock().unwrap();
+        if let Some(hit) = shared_key
+            .as_ref()
+            .and_then(|key| active.acquire_shared(key))
+        {
+            hit
+        } else {
+            let role = match shared_key {
+                Some(key) => ActiveRole::PooledShared { key, refcount: 1 },
+                None => ActiveRole::PooledExclusive,
+            };
+            active.insert(ActiveDevice {
                 dev,
                 image_config: image_config.to_path_buf(),
                 image,
-                refcount: 1,
+                role,
             });
+            drop(active);
+            if pool.config.startup_prewarm {
+                schedule_idle_pool_refill(pool, ctrl_ring, refill_virtual_size);
+            }
+            return Ok((dev_id, device_path, image_config.to_path_buf()));
         }
-    }
+    };
 
-    if pool.config.startup_prewarm {
-        schedule_idle_pool_refill(Arc::clone(&pool), ctrl_ring, refill_virtual_size);
-    }
-
-    Ok((dev_id, device_path, image_config.to_path_buf()))
+    // Do not idle a redundant business-image device.
+    drop(image);
+    stop_overlaybd_device(ctrl_ring, dev).await;
+    tracing::info!(
+        dev_id = existing_id,
+        refcount,
+        "concurrent shared overlaybd acquire reused existing device"
+    );
+    Ok((existing_id, existing_path, existing_config))
 }
 
 async fn handle_release_overlaybd(
+    devices: &ActiveDevicesLock,
     pool_state: &Option<Arc<PoolState>>,
     ctrl_ring: IoRingHandle<io_uring::squeue::Entry128>,
     dev_id: u32,
@@ -2395,43 +2307,24 @@ async fn handle_release_overlaybd(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("warm pool not enabled"))?;
 
-    // Try exclusive first.
-    if let Some((_, active)) = pool.active_exclusive.remove(&dev_id) {
-        tracing::info!(dev_id, "releasing exclusive device");
-        idle_released_device(pool, ctrl_ring, dev_id, active.dev, active.image).await;
-        return Ok(DaemonResponse::Released);
-    }
-
-    // Try shared.
-    if let Some(shared_key) = pool.shared_by_dev_id.get(&dev_id) {
-        let key = shared_key.clone();
-        drop(shared_key);
-
-        let mut remove_shared = false;
-        if let Some(mut entry) = pool.active_shared.get_mut(&key) {
-            entry.refcount = entry.refcount.saturating_sub(1);
-            remove_shared = entry.refcount == 0;
-            if !remove_shared {
-                tracing::info!(
-                    dev_id,
-                    refcount = entry.refcount,
-                    "decremented shared refcount"
-                );
-                return Ok(DaemonResponse::Released);
-            }
+    let released = devices.lock().unwrap().release_pooled(dev_id);
+    let device = match released {
+        Some(PooledRelease::Decremented(refcount)) => {
+            tracing::info!(dev_id, refcount, "decremented shared refcount");
+            return Ok(DaemonResponse::Released);
         }
+        Some(PooledRelease::Removed(device)) => *device,
+        None => bail!("device {dev_id} not found in active pool"),
+    };
 
-        if remove_shared {
-            pool.shared_by_dev_id.remove(&dev_id);
-            if let Some((_, active)) = pool.active_shared.remove(&key) {
-                tracing::info!(dev_id, "releasing shared device (refcount reached 0)");
-                idle_released_device(pool, ctrl_ring, dev_id, active.dev, active.image).await;
-                return Ok(DaemonResponse::Released);
-            }
+    match device.role {
+        ActiveRole::PooledShared { .. } => {
+            tracing::info!(dev_id, "releasing shared device (refcount reached 0)");
         }
+        _ => tracing::info!(dev_id, "releasing exclusive device"),
     }
-
-    bail!("device {dev_id} not found in active pool");
+    idle_released_device(pool, ctrl_ring, dev_id, device.dev, device.image).await;
+    Ok(DaemonResponse::Released)
 }
 
 /// Idle devices must bind daemon-owned placeholders, never business images.
@@ -2442,8 +2335,9 @@ async fn idle_released_device(
     dev: UVMUblkDev<OverlaybdTarget>,
     business_image: Arc<ImageFile>,
 ) {
-    // Clear page cache before returning to pool.
-    clear_page_cache(&dev.device_path());
+    // Clear page cache before swapping to the placeholder and returning to
+    // the pool.
+    clear_page_cache_async(&pool.flush_permits, dev.device_path()).await;
 
     let virtual_size = business_image.size_bytes();
     let (placeholder_config, placeholder_image) = match pool.placeholder_for(virtual_size).await {
@@ -2696,6 +2590,38 @@ fn update_device_size(
     new_sectors: u64,
 ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
     dev.ctrl.update_size(new_sectors)
+}
+
+/// Run the synchronous `BLKFLSBUF` flush off the Tokio worker threads while
+/// retaining the completion barrier before the device is swapped and reused.
+///
+/// The semaphore permit is moved into the blocking task so cancelling the
+/// caller cannot release the slot while `ioctl(BLKFLSBUF)` is still running.
+async fn clear_page_cache_async(permits: &Arc<Semaphore>, device_path: PathBuf) {
+    clear_page_cache_with(permits, device_path, clear_page_cache).await;
+}
+
+async fn clear_page_cache_with<F>(permits: &Arc<Semaphore>, device_path: PathBuf, clear: F)
+where
+    F: FnOnce(&Path) + Send + 'static,
+{
+    let permit = Arc::clone(permits)
+        .acquire_owned()
+        .await
+        .expect("page cache flush semaphore is never closed");
+    let log_path = device_path.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        clear(&device_path);
+    })
+    .await
+    {
+        tracing::warn!(
+            ?error,
+            path = %log_path.display(),
+            "page cache clear task failed"
+        );
+    }
 }
 
 /// Best-effort page cache clear for a block device using BLKFLSBUF ioctl.
@@ -3036,5 +2962,89 @@ mod tests {
 
         assert!(!deliver_device_handoff(&mut daemon, &test_handoff(), 7).await);
         client.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clear_page_cache_offloads_off_workers_and_waits_for_completion() {
+        let permits = Arc::new(Semaphore::new(PAGE_CACHE_FLUSH_CONCURRENCY));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let flush = tokio::spawn({
+            let permits = Arc::clone(&permits);
+            async move {
+                clear_page_cache_with(&permits, PathBuf::from("/dev/ublkb0"), move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                })
+                .await;
+            }
+        });
+
+        // Receiving `entered_rx` on a single-threaded runtime proves the flush
+        // is blocked off the Tokio worker thread while still in flight.
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("flush should run off the Tokio worker thread")
+            .unwrap();
+        assert!(!flush.is_finished());
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), flush)
+            .await
+            .expect("flush should finish after release")
+            .unwrap();
+        assert_eq!(permits.available_permits(), PAGE_CACHE_FLUSH_CONCURRENCY);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_page_cache_bounds_concurrency_across_cancellation() {
+        let permits = Arc::new(Semaphore::new(1));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let first = tokio::spawn({
+            let permits = Arc::clone(&permits);
+            async move {
+                clear_page_cache_with(&permits, PathBuf::from("/dev/ublkb0"), move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                })
+                .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("first flush should enter blocking closure")
+            .unwrap();
+
+        let (second_tx, mut second_rx) = tokio::sync::oneshot::channel();
+        let second = tokio::spawn({
+            let permits = Arc::clone(&permits);
+            async move {
+                clear_page_cache_with(&permits, PathBuf::from("/dev/ublkb1"), move |_| {
+                    let _ = second_tx.send(());
+                })
+                .await;
+            }
+        });
+
+        // Cancelling `first` must not admit `second` while the blocking task runs.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut second_rx)
+                .await
+                .is_err(),
+            "cancelling caller must not release permit before blocking task exits"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), second_rx)
+            .await
+            .expect("second flush should enter after blocking task exits")
+            .unwrap();
+        second.await.unwrap();
+        assert_eq!(permits.available_permits(), 1);
     }
 }

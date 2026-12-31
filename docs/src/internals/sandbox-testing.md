@@ -561,11 +561,14 @@ client API and the binary that setup downloads:
 1. Replace `thirdparty/firecracker-client/firecracker.yaml` with the target
    Firecracker OpenAPI spec.
 2. Run `make firecracker-client` from the repository root and review generated
-   changes under `thirdparty/firecracker-client/`.
+   changes under `thirdparty/firecracker-client/`. Match the workspace dependency
+   in `Cargo.toml` to the generated crate version and refresh `Cargo.lock`.
+   The generator converts `1.19.0-patch-v1` to `1.19.0-patch-1` for Cargo.
 3. Build the patched Firecracker release binary on a Linux host. Package it as a
-   gzip tar archive named `firecracker-{version}-{arch}.tgz` containing a
-   `firecracker` executable.
-4. Update the `[firecracker]` entry in `config/deps_manifest.toml` with the new
+   gzip tar archive named `firecracker-{version}-{arch}.tgz` for each of
+   `x86_64` and `aarch64`. Include the matching `firecracker` and
+   `cpu-template-helper` executables at the archive root.
+4. Update the `[firecracker.kvm]` entry in `config/deps_manifest.toml` with the new
    version and a download URL template that supports `{version}` and `{arch}`.
 5. Before relying on the URL in tests, verify it is a direct download:
 
@@ -574,7 +577,7 @@ client API and the binary that setup downloads:
    tar -tzf /tmp/firecracker.tgz
    ```
 
-   The archive listing should include `firecracker`.
+   Verify both executables are present.
 6. Run setup against a clean or temporary Firecracker dependency directory so it
    really downloads the archive:
 
@@ -636,20 +639,27 @@ standalone Python runner and its syntax/OCI-fixture CI job. The former
 unused/initialized-state and two-child fork matrix is not part of this suite;
 it is not reported as covered by its results.
 
-## 4.3) Legacy v9 Snapshot Recovery
+## 4.3) Legacy MMIO Snapshot Recovery
 
-`orchestrator_v9_snapshot_upgrade` in `tests/integration/orchestrator.rs` runs the
-current AgentENV test binary with old and current Firecracker processes. It
-saves v9 state, invalidates the recorded executable path, restores with the
-configured runtime, checks envd, and saves again as v1000.
+The bundled [KVM runtime](https://github.com/kvcache-ai/firecracker/releases/tag/v1.19.0-patch-v1)
+converts the fork's v9 and v1000 MMIO VM state in memory and writes v1001 on
+the next save. Legacy PCI and upstream v13 snapshots are unsupported. Upgrade
+all nodes that can receive v1001 snapshots before publishing them. Older
+runtimes cannot read v1001. Keep the original VM state, memory and disks
+together for rollback. Follow the [node upgrade guidance](./persistence-artifact-inventory.md)
+for local snapshots and paused sandboxes.
 
-1. Prepare `v9-node.toml` and `current-node.toml` with their respective runtimes
-   and matching helpers. Use absolute paths and the same state, storage,
-   network, guest kernel, and boot arguments in both configurations.
+The two opt-in x86_64 tests in `tests/integration/orchestrator.rs` use the
+current AgentENV test binary with old and current Firecracker processes. Each
+test verifies the old snapshot version, invalidates the recorded executable
+path, restores with the configured runtime, checks envd and saves again as v1001.
+
+1. Prepare `v9-node.toml`, `v1000-node.toml` and `current-node.toml` with their
+   respective runtimes and matching helpers. Use absolute paths and the same
+   isolated state, storage, network, guest kernel and boot arguments.
 2. Complete the integration host setup above and build the daemon with
    `make build-ublk PROFILE=debug`.
-3. Run the test explicitly; it is ignored by default because it needs both
-   runtime versions:
+3. Run both upgrade tests on the isolated host.
 
    ```bash
    AENV_HOME_PATH=/absolute/path/isolated-test/home \
@@ -658,9 +668,9 @@ configured runtime, checks envd, and saves again as v1000.
    AENV_UBLK_DAEMON_BINARY_PATH="$PWD/target/debug/uvm-ublk-daemon" \
    AENV_CONFIG_PATH=/absolute/path/current-node.toml \
    AENV_TEST_V9_CONFIG=/absolute/path/v9-node.toml \
+   AENV_TEST_V1000_CONFIG=/absolute/path/v1000-node.toml \
    scripts/run-with-capabilities.sh cargo test -p agentenv \
-     --test orchestrator_integration orchestrator::orchestrator_v9_snapshot_upgrade \
-     -- --exact --ignored --nocapture
+     --test orchestrator_integration snapshot_upgrade -- --ignored --nocapture
    ```
 
 For service-upgrade validation, create templates and paused records with the old

@@ -12,10 +12,10 @@ and 5xx for extension-internal failures.
 
 | Hook | When | Request | Response |
 |------|------|---------|----------|
-| `start-fresh` | Before a fresh sandbox boots, after its network slot is allocated | `sandboxId`, `sandboxInstanceId`, `networkNamespacePath`, `hostInteractionIp`, `customExtensionParams`, `metadata` | optional `extraBootArgs` appended to the kernel cmdline |
+| `start-fresh` | Before a fresh sandbox boots, after its network slot is allocated | `sandboxId`, `teamId`, `sandboxInstanceId`, `networkNamespacePath`, `hostInteractionIp`, `customExtensionParams`, `metadata` | optional `extraBootArgs` appended to the kernel cmdline |
 | `start-resume` | Before a sandbox resumes from a snapshot (template launch, resume after pause, fork child) | same as above | none |
-| `patch-params` | When a user PATCHes the sandbox's params | `sandboxId`, `patch` (verbatim user body), `metadata` | updated **full** `customExtensionParams` |
-| `stop` | When the sandbox runtime is torn down, before the network slot is released | `sandboxId`, `sandboxInstanceId` | none |
+| `patch-params` | When a user PATCHes the sandbox's params | `sandboxId`, `teamId`, `patch` (verbatim user body), `metadata` | updated **full** `customExtensionParams` |
+| `stop` | When the sandbox runtime is torn down, before the network slot is released | `sandboxId`, `teamId`, `sandboxInstanceId` | none |
 
 Notes:
 

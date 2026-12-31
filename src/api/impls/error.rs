@@ -209,7 +209,8 @@ impl From<MetaError> for ApiError {
             | MetaError::VolumeNameConflict { .. }
             | MetaError::VolumeReserved { .. }
             | MetaError::VolumeNotReady { .. }
-            | MetaError::BuildConflict { .. } => Self::Conflict(err.to_string()),
+            | MetaError::BuildConflict { .. }
+            | MetaError::TeamConflict { .. } => Self::Conflict(err.to_string()),
             MetaError::MissingLayers { .. } | MetaError::Unavailable { .. } => {
                 Self::ServiceUnavailable(err.to_string())
             }
@@ -301,7 +302,10 @@ impl From<OrchestratorError> for ApiError {
                 operation,
                 Self::internal_from(source.as_ref()).into_message()
             )),
-            OrchestratorError::SandboxOperationConflict { .. } => Self::Conflict(err.to_string()),
+            OrchestratorError::SandboxOperationConflict { .. }
+            | OrchestratorError::UnsupportedBackendOperation { .. } => {
+                Self::Conflict(err.to_string())
+            }
             other => Self::internal_from(&other),
         }
     }

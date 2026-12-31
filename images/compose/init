@@ -24,9 +24,15 @@ start() {
 }
 # Never restart the daemons: the snapshotter keeps active snapshots in memory,
 # and VM snapshots preserve the running processes.
+set -- /usr/local/bin/dockerd --config-file /etc/docker/daemon.json
+# Docker creates container cgroups separately from the daemon's own cgroup.
+# Older tools drives do not provide a shared payload subtree.
+if [ -n "$AGENTENV_PAYLOAD_CGROUP" ]; then
+    set -- "$@" --cgroup-parent="$AGENTENV_PAYLOAD_CGROUP/docker"
+fi
 start snapshotter /run/containerd-plain-snapshotter/snapshotter.sock /usr/local/bin/plain-snapshotter &&
     start containerd /run/containerd/containerd.sock /usr/local/bin/containerd --config /etc/containerd/config.toml &&
-    start docker /var/run/docker.sock /usr/local/bin/dockerd --config-file /etc/docker/daemon.json
+    start docker /var/run/docker.sock "$@"
 # Stay alive even if a daemon fails: PID 1 exiting would panic the guest and take
 # envd and these logs with it. `aenv compose up` reports Docker readiness failures.
 while :; do wait; sleep 3600; done

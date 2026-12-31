@@ -8,6 +8,7 @@ or snapshot ID or alias, or an OCI image reference with `--cold`.
 ```bash
 aenv start my-ubuntu
 aenv start --cold ubuntu:24.04              # start directly from an OCI image
+aenv start --cold --backend qemu ubuntu:24.04   # boot it on QEMU instead
 ```
 
 Sandboxes started by `aenv` always require token-authenticated envd access. The
@@ -16,6 +17,7 @@ CLI obtains and manages the access token automatically.
 | Flag | Description |
 |------|-------------|
 | `--cold` | Start directly from an external OCI image instead of a template or snapshot |
+| `--backend <firecracker\|qemu>` | VMM for a cold start; only valid with `--cold`. Defaults to `firecracker`. `qemu` needs a Linux x86_64 KVM server; QEMU sandboxes support pause/resume, snapshots and forks, but snapshots and forks cannot include attached drives or volumes. |
 | `--timeout <secs>` | Sandbox TTL in seconds (default: 300) |
 | `--cpu <count>` | CPU cores; only valid with `--cold`. Defaults to `[machine].vcpu_count` on the server. Alias: `--cpu-count`. |
 | `--memory <MiB>` | Memory in MiB; only valid with `--cold`. Defaults to `[machine].mem_size_mib` on the server. Aliases: `--memory-mb`, `--mem`. |
@@ -65,6 +67,12 @@ aenv connect <sandbox-id>
 
 Resumes the sandbox if paused before attaching.
 
+In a Windows sandbox, the shell is `cmd.exe`.
+
+| Flag | Description |
+|------|-------------|
+| `--vnc` | Open the graphical console of a QEMU Windows sandbox instead of a shell. `aenv` serves it on a local port with a random VNC password, opens the system VNC viewer (`open` on macOS, `xdg-open` elsewhere), and keeps the sandbox alive until you press Ctrl-C. |
+
 ## `aenv exec <sandbox-id> <command> [args...]`
 
 Run a one-shot command in a sandbox and stream its output.
@@ -94,11 +102,25 @@ aenv upload --user app <sandbox-id> ./config.json config.json
 |------|-------------|
 | `--user <user>` | Resolve relative remote file paths as this user and set the uploaded file's owner |
 
+For a Windows guest, use a drive-absolute remote path with either slash
+style. Quote backslashes in a POSIX shell. For example, the following
+commands upload a file to `C:\work\config.json` and download it to the
+existing local `backup` directory.
+
+```bash
+aenv upload <sandbox-id> ./config.json 'C:\work\'
+aenv download <sandbox-id> 'C:\work\config.json' ./backup/
+```
+
+Both commands treat backslashes as separators only in paths starting with a
+drive letter, a colon and a slash or backslash. Use an absolute POSIX path
+for a Linux file whose name looks like a Windows path.
+
 For directory uploads, the remote path must be absolute and `--user` is not
-supported. If the remote destination ends in `/` or already exists as a
-directory, the local directory name is appended. Otherwise the destination is
-used as the new directory root. Hidden files and empty directories are copied;
-symbolic links and special files are rejected.
+supported. If the remote destination ends in a separator or already exists
+as a directory, the local directory name is appended. Otherwise the
+destination is used as the new directory root. Hidden files and empty
+directories are copied. Symbolic links and special files are rejected.
 
 Upload copies file contents and directory structure only. It does **not**
 preserve host ownership or group, permissions (including executable bits),

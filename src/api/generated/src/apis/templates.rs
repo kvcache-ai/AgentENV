@@ -143,6 +143,24 @@ pub enum TemplatesTemplateIdGetResponse {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[must_use]
 #[allow(clippy::large_enum_variant)]
+pub enum TemplatesTemplateIdPatchResponse {
+    /// The template was updated successfully
+    Status200_TheTemplateWasUpdatedSuccessfully(models::TemplateUpdateResponse),
+    /// Bad request
+    Status400_BadRequest(models::Error),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Not found
+    Status404_NotFound(models::Error),
+    /// Conflict
+    Status409_Conflict(models::Error),
+    /// Server error
+    Status500_ServerError(models::Error),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
 pub enum V2TemplatesGetResponse {
     /// Successfully returned all templates
     Status200_SuccessfullyReturnedAllTemplates {
@@ -305,6 +323,20 @@ pub trait Templates<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         path_params: &models::TemplatesTemplateIdGetPathParams,
         query_params: &models::TemplatesTemplateIdGetQueryParams,
     ) -> Result<TemplatesTemplateIdGetResponse, E>;
+
+    /// Update template.
+    ///
+    /// TemplatesTemplateIdPatch - PATCH /templates/{templateID}
+    async fn templates_template_id_patch(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::TemplatesTemplateIdPatchPathParams,
+        body: &models::TemplateUpdateRequest,
+    ) -> Result<TemplatesTemplateIdPatchResponse, E>;
 
     /// List templates (v2).
     ///

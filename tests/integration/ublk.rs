@@ -1,4 +1,5 @@
 use crate::common;
+use agentenv::snapshot::mock::wait_for_startup_recording;
 use agentenv::snapshot::SnapshotPlacement;
 use agentenv::types::SandboxId;
 
@@ -79,5 +80,5 @@ async fn overlaybd_ublk_lifecycle() -> Result<()> {
     );
 
     resumed.stop().await?;
-    Ok(())
+    wait_for_startup_recording(snapshot).await
 }

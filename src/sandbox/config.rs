@@ -5,16 +5,18 @@
 //! states and snapshot configs.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 
 use crate::cfg::{AppConfig, ConfigManager, EnvdConfig, ToolsConfig};
 use crate::sandbox::{
-    validate_drive_id, CustomExtensionParams, EnvdAccessToken, ExtraDrive, GuestMetadata,
-    OverlaybdConfig, SandboxLaunchConfig, SandboxNetworkPolicy, SnapshotRuntimeManifest,
+    validate_drive_id, CustomExtensionParams, EnvdAccessToken, ExtraDrive, FreshSandboxBuildSpec,
+    GuestMetadata, OverlaybdConfig, SandboxLaunchConfig, SandboxNetworkPolicy,
+    SnapshotRuntimeManifest,
 };
 use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::SandboxId;
@@ -61,6 +63,10 @@ pub struct SandboxCommonConfig {
     /// User-provided sandbox metadata retained across pause/resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_metadata: Option<HashMap<String, String>>,
+    /// Team that owns the sandbox, retained across pause/resume for the
+    /// custom extension hooks. Paused records predating tenancy are admin's.
+    #[serde(default)]
+    pub team_id: crate::types::TeamId,
     /// Effective disk I/O rate limit for the user rootfs drive. Carried in the
     /// common config so fresh boot and snapshot resume apply the same config
     /// and it persists across pause/resume, instead of each path reaching for
@@ -92,20 +98,32 @@ impl SandboxCommonConfig {
             network_policy: None,
             custom_extension_params: None,
             user_metadata: None,
+            team_id: crate::types::TeamId::default(),
             disk_rate_limit: crate::cfg::DiskRateLimitConfig::default(),
             envd_access_token: None,
         }
     }
 
     pub fn from_app_config(config: &AppConfig) -> Result<Self> {
+        Self::from_app_config_with_paths(
+            config,
+            config.firecracker.work_dir.clone(),
+            config.firecracker.serial_dir.clone(),
+        )
+    }
+
+    pub fn from_app_config_with_paths(
+        config: &AppConfig,
+        work_base_dir: Option<PathBuf>,
+        serial_output_base_dir: Option<PathBuf>,
+    ) -> Result<Self> {
         let mut common = Self::new(config.resolved_tools_version().to_string());
         common.envd_version = config.envd.version.clone();
         common.disk_rate_limit = config.machine.disk_rate_limit.clone();
         common.rootfs_allow_shrink = config.ublk.overlaybd.allow_shrink;
         common.control_plane_port = config.tools.control_plane_port;
-        common.work_base_dir = config.firecracker.work_dir.clone();
-        common.serial_output_base_dir =
-            Self::resolve_serial_output_dir(config.firecracker.serial_dir.clone())?;
+        common.work_base_dir = work_base_dir;
+        common.serial_output_base_dir = Self::resolve_serial_output_dir(serial_output_base_dir)?;
         Ok(common)
     }
 
@@ -152,6 +170,21 @@ impl SandboxCommonConfig {
         Ok(Some(output_dir))
     }
 
+    /// Apply a fresh build's disk size, drives and command context.
+    pub(crate) fn apply_build_spec(&mut self, build_spec: &FreshSandboxBuildSpec) -> Result<()> {
+        let disk_size_mib = build_spec.resources.disk_size_mib;
+        self.rootfs_virtual_size = (disk_size_mib != 0)
+            .then(|| u64::from(disk_size_mib).checked_mul(1024 * 1024))
+            .map(|size| size.context("requested rootfs size overflows bytes"))
+            .transpose()?;
+        self.extra_drives = build_spec.extra_drives.clone();
+        let context = &build_spec.context;
+        self.env_vars = (!context.env_vars.is_empty()).then(|| context.env_vars.clone());
+        self.default_workdir = Some(context.workdir.clone());
+        self.default_user = context.user.clone();
+        Ok(())
+    }
+
     /// Apply a fresh launch request's identity, auth, policy and metadata.
     pub fn apply_launch_config(&mut self, launch_config: &SandboxLaunchConfig) {
         if let Some(env_vars) = launch_config
@@ -170,6 +203,7 @@ impl SandboxCommonConfig {
         self.network_policy = launch_config.network.clone();
         self.custom_extension_params = launch_config.custom_extension_params.clone();
         self.user_metadata = launch_config.user_metadata.clone();
+        self.team_id = launch_config.team_id;
         self.envd_access_token = launch_config.envd_access_token.clone();
     }
 
@@ -284,6 +318,7 @@ impl SandboxCommonConfig {
 
         // A new sandbox uses its launch metadata, not the source snapshot's provenance.
         self.user_metadata = launch_config.user_metadata.clone();
+        self.team_id = launch_config.team_id;
 
         if let Some(launch_env_vars) = &launch_config.env_vars {
             self.env_vars
@@ -321,6 +356,22 @@ impl SandboxCommonConfig {
         self.rootfs_virtual_size = Some(manifest.rootfs.virtual_size);
         self.extra_drives = manifest.extra_drives();
         self.extra_drives.extend(volume_drives);
+    }
+}
+
+/// Create a sandbox runtime work directory named `{prefix}*` under
+/// `work_dir`, or the system temp directory. Startup recovery reclaims stale
+/// directories by these prefixes.
+pub(crate) fn create_sandbox_work_dir(work_dir: Option<&Path>, prefix: &str) -> Result<TempDir> {
+    match work_dir {
+        Some(parent) => {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create sandbox work_dir {}", parent.display()))?;
+            TempDir::with_prefix_in(prefix, parent).with_context(|| {
+                format!("create sandbox work directory under {}", parent.display())
+            })
+        }
+        None => TempDir::with_prefix(prefix).context("create sandbox work directory"),
     }
 }
 
@@ -379,7 +430,6 @@ fn validate_overlaybd_extra_drive(
 mod tests {
     use super::*;
     use crate::types::ExtraDriveKind;
-    use std::path::Path;
     use tempfile::tempdir;
 
     fn write_file(dir: &Path, name: &str) -> PathBuf {

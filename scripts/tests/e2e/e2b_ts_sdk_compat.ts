@@ -2,10 +2,13 @@
 /**
  * E2B TypeScript SDK compatibility checks for AgentENV.
  */
+import { rejects } from "node:assert/strict";
 import {
   Sandbox,
+  SandboxNotFoundError,
   Template,
   Volume,
+  VolumeNotFoundError,
   type BuildInfo,
   type ConnectionOpts,
 } from "e2b";
@@ -55,6 +58,71 @@ async function deleteManagedVolume(
   );
 }
 
+async function checkTeamIsolation(
+  build: BuildInfo,
+  sandboxId: string,
+  volume: Volume,
+  owner: ConnectionOpts,
+): Promise<void> {
+  const peerKey = process.env.E2B_COMPAT_TEAM_A_PEER_KEY;
+  const otherKey = process.env.E2B_COMPAT_TEAM_B_KEY;
+  if (!peerKey || !otherKey) throw new Error("missing SDK team keys");
+  const peer = { ...owner, apiKey: peerKey };
+  const other = { ...owner, apiKey: otherKey };
+
+  check(
+    await Template.exists(build.name, peer),
+    "team A's second key cannot see its template",
+  );
+  check(
+    !(await Template.exists(build.name, other)),
+    "team B can see a private template",
+  );
+  check(
+    (await Sandbox.getInfo(sandboxId, peer)).sandboxId === sandboxId,
+    "team A's second key cannot read its sandbox",
+  );
+  await rejects(Sandbox.getInfo(sandboxId, other), SandboxNotFoundError);
+
+  // The SDK has no visibility setter. Publish only this run's new template.
+  const response = await fetch(`${owner.apiUrl}/templates/${build.templateId}`, {
+    method: "PATCH",
+    headers: { "X-API-Key": owner.apiKey!, "Content-Type": "application/json" },
+    body: JSON.stringify({ public: true }),
+  });
+  check(response.ok, `publishing template returned HTTP ${response.status}`);
+  const otherSandbox = await Sandbox.create(build.name, {
+    ...other,
+    timeoutMs: 90_000,
+  });
+  try {
+    const a = await Sandbox.list(peer).nextItems();
+    const b = await Sandbox.list(other).nextItems();
+    check(
+      a.length === 1 && a[0].sandboxId === sandboxId,
+      "team A's sandbox list is not isolated",
+    );
+    check(
+      b.length === 1 && b[0].sandboxId === otherSandbox.sandboxId,
+      "team B's sandbox list is not isolated",
+    );
+  } finally {
+    await otherSandbox.kill();
+  }
+
+  const otherVolume = await Volume.create(volume.name, other);
+  try {
+    check(
+      otherVolume.volumeId !== volume.volumeId,
+      "same-name volumes share an ID across teams",
+    );
+    await rejects(Volume.getInfo(volume.volumeId, other), VolumeNotFoundError);
+  } finally {
+    await deleteManagedVolume(otherVolume.volumeId, other);
+  }
+  log("team keys share access within a team and isolate sandboxes and volumes across teams");
+}
+
 async function main(): Promise<void> {
   const templateName =
     process.env.E2B_COMPAT_TEMPLATE_NAME ?? `e2b-ts-sdk-${Date.now()}`;
@@ -77,7 +145,9 @@ async function main(): Promise<void> {
   if (!apiUrl) throw new Error("E2B_API_URL is not set");
   if (!sandboxUrl) throw new Error("E2B_SANDBOX_URL is not set");
   if (!apiKey) throw new Error("E2B_API_KEY is not set");
-  const connOpts = { apiUrl, apiKey, sandboxUrl };
+  const adminOpts = { apiUrl, apiKey, sandboxUrl };
+  const teamKey = process.env.E2B_COMPAT_TEAM_A_KEY;
+  const connOpts = { ...adminOpts, apiKey: teamKey ?? apiKey };
 
   let buildInfo: BuildInfo | null = null;
   let derivedBuildInfo: BuildInfo | null = null;
@@ -162,6 +232,10 @@ async function main(): Promise<void> {
       "Sandbox.list did not include the SDK-created volume mount",
     );
     log("sandbox list includes SDK-created sandbox");
+
+    if (teamKey) {
+      await checkTeamIsolation(buildInfo, sandbox.sandboxId, volume, connOpts);
+    }
 
     const result = await retry(
       () =>
@@ -291,7 +365,7 @@ async function main(): Promise<void> {
           cpuCount: 1,
           memoryMB: 128,
           skipCache: true,
-          ...connOpts,
+          ...adminOpts,
         },
       );
 
@@ -321,7 +395,7 @@ async function main(): Promise<void> {
           baseTemplate: publicTemplate,
         },
         secure: true,
-        ...connOpts,
+        ...adminOpts,
       });
       check(
         !!derivedSandbox.sandboxId,
@@ -394,7 +468,7 @@ async function main(): Promise<void> {
 
     if (derivedBuildInfo !== null) {
       try {
-        await Sandbox.deleteSnapshot(derivedBuildInfo.templateId, connOpts);
+        await Sandbox.deleteSnapshot(derivedBuildInfo.templateId, adminOpts);
       } catch (error) {
         log(`cleanup from_template template delete failed: ${error}`);
       }

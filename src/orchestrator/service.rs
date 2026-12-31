@@ -15,10 +15,10 @@ use crate::metadata::SnapshotPinner;
 use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
 use crate::sandbox::{
-    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi,
-    FirecrackerSandboxFactory, PausedSandboxState, RuntimeArtifactSet, SandboxAccessTokenGenerator,
-    SandboxBackend, SandboxBackendFactory, SandboxCaptureError, SandboxForkSpec,
-    SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy, SandboxRuntimeInfo,
+    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi, PausedSandboxState,
+    RuntimeArtifactSet, SandboxAccessTokenGenerator, SandboxBackend, SandboxBackendFactory,
+    SandboxBackendKind, SandboxCaptureError, SandboxFactory, SandboxForkSpec, SandboxLaunchConfig,
+    SandboxLogEntry, SandboxNetworkPolicy, SandboxRuntimeInfo,
 };
 use crate::snapshot::{SnapshotId, SnapshotRuntimeVersions};
 use crate::types::{bytes_to_mib_ceil, SandboxId, SandboxResources};
@@ -96,7 +96,7 @@ enum FailedLaunchStage {
 
 pub struct Orchestrator<
     S: MetadataStore = InMemoryMetadataStore,
-    F: SandboxBackendFactory = FirecrackerSandboxFactory,
+    F: SandboxBackendFactory = SandboxFactory,
     P: SandboxPersister = FileBackedSandboxPersister,
 > {
     store: S,
@@ -121,11 +121,11 @@ pub struct Orchestrator<
     background_teardowns: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
-impl Orchestrator<InMemoryMetadataStore, FirecrackerSandboxFactory, DisabledSandboxPersister> {
+impl Orchestrator<InMemoryMetadataStore, SandboxFactory, DisabledSandboxPersister> {
     pub async fn with_in_memory_store() -> Arc<Self> {
         Self::new(
             InMemoryMetadataStore::new(),
-            FirecrackerSandboxFactory::new(),
+            SandboxFactory::new(),
             DisabledSandboxPersister::default(),
         )
         .await
@@ -490,6 +490,7 @@ where
         }
 
         let CreateSandboxRequest {
+            team_id,
             source,
             timeout,
             timeout_action,
@@ -534,6 +535,7 @@ where
                     .or_else(|| committed.custom_extension_params.clone());
                 let launch_config = SandboxLaunchConfig {
                     sandbox_id,
+                    team_id,
                     snapshot_id: record.id.to_string(),
                     env_vars,
                     network: network_policy.runtime_policy(),
@@ -546,7 +548,10 @@ where
                 };
 
                 let transitional_metadata = SandboxMetadata {
+                    backend: crate::sandbox::SandboxBackendKind::of_snapshot(record),
+                    guest_os: record.manifest.runtime_manifest().guest_os,
                     id: sandbox_id,
+                    team_id,
                     template_builder,
                     snapshot_id: record.id.to_string(),
                     snapshot_alias: record.alias.as_ref().map(ToString::to_string),
@@ -582,7 +587,9 @@ where
                 image_configs,
             } => {
                 let mut build_spec = *build_spec;
+                let backend = build_spec.backend;
                 build_spec.extra_drives.extend(launch_extra_drives);
+                let guest_os = build_spec.guest_os;
                 let resources = build_spec.resources;
                 let context = build_spec.context.clone();
                 let launch_image_configs = *image_configs;
@@ -593,6 +600,7 @@ where
                 // Keep the source image reference out of guest-visible MMDS metadata.
                 let launch_config = SandboxLaunchConfig {
                     sandbox_id,
+                    team_id,
                     snapshot_id: "unknown".to_owned(),
                     env_vars,
                     network: network_policy.runtime_policy(),
@@ -605,12 +613,15 @@ where
                 };
 
                 let transitional_metadata = SandboxMetadata {
+                    backend,
+                    guest_os,
                     id: sandbox_id,
+                    team_id,
                     template_builder,
                     snapshot_id: image_ref,
                     snapshot_alias: None,
                     virtualization_mode: ConfigManager::global_config().virtualization_mode,
-                    runtime_versions: configured_runtime_versions(),
+                    runtime_versions: configured_runtime_versions(backend),
                     resources,
                     context,
                     image_configs: launch_image_configs,
@@ -823,6 +834,12 @@ where
                             &[SandboxState::Forking],
                         )
                         .await;
+                }
+                if matches!(&err, crate::sandbox::SandboxCaptureError::Unsupported(_)) {
+                    return Err(OrchestratorError::UnsupportedBackendOperation {
+                        backend: source_metadata.backend,
+                        operation: "fork",
+                    });
                 }
                 return Err(OrchestratorError::SandboxOperationFailed {
                     sandbox_id: source_sandbox_id,
@@ -2231,6 +2248,32 @@ where
         Ok(())
     }
 
+    /// VNC socket of a running sandbox's graphical console; `None` when its
+    /// backend exports none.
+    pub async fn vnc_socket(&self, sandbox_id: SandboxId) -> Result<Option<std::path::PathBuf>> {
+        let metadata = self
+            .store
+            .get(&sandbox_id)
+            .await?
+            .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
+        let not_running = OrchestratorError::InvalidSandboxState {
+            sandbox_id,
+            state: metadata.state,
+        };
+        if metadata.state != SandboxState::Running || metadata.template_builder {
+            return Err(not_running);
+        }
+        let sandbox = self
+            .sandboxes
+            .read()
+            .await
+            .get(&sandbox_id)
+            .cloned()
+            .ok_or(not_running)?;
+        let socket = sandbox.lock().await.vnc_socket();
+        Ok(socket)
+    }
+
     /// Patch the custom extension params of a running sandbox.
     ///
     /// The patch document is passed through verbatim to the custom
@@ -2300,7 +2343,12 @@ where
             }
         })?;
         let new_params = client
-            .hook_patch_params(sandbox_id, patch, metadata.user_metadata.as_ref())
+            .hook_patch_params(
+                sandbox_id,
+                metadata.team_id,
+                patch,
+                metadata.user_metadata.as_ref(),
+            )
             .await
             .map_err(|source| OrchestratorError::SandboxOperationFailed {
                 sandbox_id,
@@ -2870,7 +2918,12 @@ where
             debug!("skipping runtime proxy route publication because sandbox handle is stale");
         }
 
-        info!("sandbox launch completed");
+        info!(
+            cpu = runtime_resources.cpu_count,
+            memory_mib = runtime_resources.memory_mib,
+            disk_mib = runtime_resources.disk_size_mib,
+            "sandbox launch completed"
+        );
         Ok(final_metadata)
     }
 
@@ -3388,6 +3441,11 @@ where
         }
     }
 
+    pub(crate) async fn add_metadata_for_test(&self, metadata: SandboxMetadata) -> Result<()> {
+        self.store.add(metadata).await?;
+        Ok(())
+    }
+
     pub(crate) async fn set_metadata_state_for_test(
         &self,
         sandbox_id: SandboxId,
@@ -3405,7 +3463,7 @@ where
                     state,
                     ..Default::default()
                 };
-                self.store.add(metadata.clone()).await?;
+                self.add_metadata_for_test(metadata).await?;
             }
         }
 
@@ -3479,11 +3537,22 @@ fn resources_with_runtime_info(
     resources
 }
 
-fn configured_runtime_versions() -> SnapshotRuntimeVersions {
+/// Versions a fresh sandbox of `backend` boots with on this node.
+fn configured_runtime_versions(backend: SandboxBackendKind) -> SnapshotRuntimeVersions {
     let config = ConfigManager::global_config();
+    let (kernel_version, vmm_version) = match backend {
+        SandboxBackendKind::Firecracker => (
+            config.resolved_kernel_version(),
+            config.resolved_firecracker_version(),
+        ),
+        SandboxBackendKind::Qemu => (
+            config.resolved_qemu_kernel_version(),
+            config.resolved_qemu_version(),
+        ),
+    };
     SnapshotRuntimeVersions::new(
-        config.resolved_kernel_version().to_string(),
-        config.resolved_firecracker_version().to_string(),
+        kernel_version.to_string(),
+        vmm_version.to_string(),
         config.envd.version.clone(),
         config.resolved_tools_version().to_string(),
     )
