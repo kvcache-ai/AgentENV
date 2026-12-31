@@ -21,9 +21,10 @@ use super::backend::{
     SandboxForkResult, SandboxForkSpecs, SandboxRuntimeInfo,
 };
 use super::{FreshSandboxBuildSpec, SandboxCaptureError, SandboxLaunchConfig};
+use crate::sandbox::custom_extension::PreCaptureCheckError;
 use crate::sandbox::CustomExtensionParams;
 use crate::snapshot::{SnapshotHandle, SnapshotRecord};
-use crate::types::RuntimeArtifactSet;
+use crate::types::{RuntimeArtifactSet, SandboxId};
 
 #[derive(Debug)]
 pub struct MockSnapshot;
@@ -60,9 +61,18 @@ pub enum MockOperation {
 pub enum MockAction {
     Succeed,
     SucceedAfter(Duration),
-    Fail { message: String },
-    FailTerminal { message: String },
-    FailAfter { delay: Duration, message: String },
+    Fail {
+        message: String,
+    },
+    FailTerminal {
+        message: String,
+    },
+    FailAfter {
+        delay: Duration,
+        message: String,
+    },
+    /// Recoverable capture failure carrying a pre-capture denial marker.
+    FailPreCapture,
 }
 
 #[derive(Default)]
@@ -194,6 +204,7 @@ impl MockBehavior {
                 sleep(delay).await;
                 Err(fail(message))
             }
+            MockAction::FailPreCapture => Err(fail("pre-capture failure".to_string())),
         }
     }
 
@@ -218,13 +229,20 @@ impl MockBehavior {
                 thread::sleep(delay);
                 Err(fail(message))
             }
+            MockAction::FailPreCapture => Err(fail("pre-capture failure".to_string())),
         }
     }
 
     async fn apply_capture_result(&self, operation: MockOperation) -> SandboxCaptureResult<()> {
         self.run_operation_hook(operation);
+        let action = self.pop_action(operation);
+        if matches!(action, MockAction::FailPreCapture) {
+            return Err(SandboxCaptureError::recoverable(
+                PreCaptureCheckError::new_for_test(true, SandboxId::new()).into(),
+            ));
+        }
         Self::run_async_action(
-            self.pop_action(operation),
+            action,
             |message| SandboxCaptureError::recoverable(anyhow!(message)),
             |message| SandboxCaptureError::terminal(anyhow!(message)),
         )

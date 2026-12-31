@@ -15,6 +15,8 @@ url = "http://127.0.0.1:9090"
 
 `AENV_CUSTOM_EXTENSION_URL` works as well. When `url` is unset, the integration is fully disabled: no hooks are called and `customExtensionParams` must be empty.
 
+Set `pre_capture_check = true` to require the extension's approval before a pause, live snapshot, or fork captures the source VM. It is off by default and requires `url` to be configured. See [Lifecycle Hooks](./lifecycle-hooks.md#lifecycle-hooks) for the `pre-capture` request and failure semantics.
+
 ## Use the Extension
 
 Use `customExtensionParams` to pass extension-specific settings for a sandbox.

@@ -14,6 +14,7 @@ use crate::image::cache::{ImageCacheService, RuntimeImageOwner};
 use crate::metadata::SnapshotPinner;
 use crate::prometheus::SandboxStageTimer;
 use crate::repository::RepositoryError;
+use crate::sandbox::custom_extension::PreCaptureCheckError;
 use crate::sandbox::{
     CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi, PausedSandboxState,
     RuntimeArtifactSet, SandboxAccessTokenGenerator, SandboxBackend, SandboxBackendFactory,
@@ -64,6 +65,19 @@ const WAIT_TRANSITION_TIMEOUT: Duration = Duration::from_secs(60);
 const SANDBOX_EVENT_CHANNEL_CAPACITY: usize = 1024;
 const MAX_SANDBOX_LOG_LIMIT: usize = 1000;
 const SANDBOX_LOG_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// After a pre-capture failure defers an automatic pause, wait this long
+/// before retrying so a declined capture cannot spin the eviction loop.
+/// Explicit pause and deletion are not delayed.
+const AUTO_PAUSE_PRE_CAPTURE_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+fn has_pre_capture_failure(err: &OrchestratorError) -> bool {
+    let OrchestratorError::SandboxOperationFailed { source, .. } = err else {
+        return false;
+    };
+    source
+        .chain()
+        .any(|cause| cause.downcast_ref::<PreCaptureCheckError>().is_some())
+}
 
 #[derive(Clone, Debug)]
 enum ShutdownOutcome {
@@ -105,6 +119,7 @@ pub struct Orchestrator<
     sandboxes: RwLock<HashMap<SandboxId, SandboxHandle>>,
     template_build_ids: RwLock<HashSet<SandboxId>>,
     deletions: Mutex<HashMap<SandboxId, Arc<Mutex<DeleteProgress>>>>,
+    auto_pause_retry_after: Mutex<HashMap<SandboxId, tokio::time::Instant>>,
     proxy_routes: RwLock<ProxyRouteTable>,
     next_proxy_route_version: AtomicU64,
     counters: OrchestratorCounters,
@@ -260,6 +275,7 @@ where
             sandboxes: RwLock::new(HashMap::new()),
             template_build_ids: RwLock::new(HashSet::new()),
             deletions: Mutex::new(HashMap::new()),
+            auto_pause_retry_after: Mutex::new(HashMap::new()),
             proxy_routes: RwLock::new(ProxyRouteTable::default()),
             next_proxy_route_version: AtomicU64::new(1),
             counters: OrchestratorCounters::default(),
@@ -2553,6 +2569,7 @@ where
             return Ok(Vec::new());
         }
 
+        self.prune_auto_pause_retries().await;
         let eviction_cutoff = SystemTime::now();
         let expired = self.store.list_expired(eviction_cutoff).await?;
         let mut evicted_ids = Vec::new();
@@ -2564,6 +2581,11 @@ where
                 | (SandboxState::Paused, _) => SandboxState::Killing,
                 _ => continue,
             };
+            if claimed_state == SandboxState::Pausing && self.auto_pause_deferred(metadata.id).await
+            {
+                debug!(sandbox_id = %metadata.id, "skipping automatic pause while pre-capture retry backoff is active");
+                continue;
+            }
             // Use the same operation lock as explicit deletion before claiming Killing.
             let deletion = self.deletion_progress(metadata.id).await;
             let mut progress = deletion.lock_owned().await;
@@ -2592,6 +2614,17 @@ where
                             }
                         };
                         if let Err(err) = &result {
+                            if claimed_state == SandboxState::Pausing
+                                && has_pre_capture_failure(err)
+                            {
+                                this.defer_auto_pause(sandbox_id).await;
+                                warn!(
+                                    %sandbox_id,
+                                    retry_after_secs = AUTO_PAUSE_PRE_CAPTURE_RETRY_DELAY.as_secs(),
+                                    error = %err,
+                                    "automatic pause deferred after custom extension pre-capture check"
+                                );
+                            }
                             warn!(%sandbox_id, ?action, ?claimed_state, error = ?err, "failed to auto-evict expired sandbox");
                         }
                         Ok(result.is_ok())
@@ -2609,7 +2642,13 @@ where
                 Err(err) => Err(err),
             };
             match result {
-                Ok(true) => evicted_ids.push(metadata.id),
+                Ok(true) => {
+                    self.auto_pause_retry_after
+                        .lock()
+                        .await
+                        .remove(&metadata.id);
+                    evicted_ids.push(metadata.id);
+                }
                 Ok(false) => continue,
                 Err(err) => warn!(
                     sandbox_id = %metadata.id,
@@ -2621,6 +2660,29 @@ where
         }
 
         Ok(evicted_ids)
+    }
+
+    async fn prune_auto_pause_retries(&self) {
+        let now = tokio::time::Instant::now();
+        self.auto_pause_retry_after
+            .lock()
+            .await
+            .retain(|_, at| *at > now);
+    }
+
+    async fn auto_pause_deferred(&self, sandbox_id: SandboxId) -> bool {
+        self.auto_pause_retry_after
+            .lock()
+            .await
+            .get(&sandbox_id)
+            .is_some_and(|at| *at > tokio::time::Instant::now())
+    }
+
+    async fn defer_auto_pause(&self, sandbox_id: SandboxId) {
+        self.auto_pause_retry_after.lock().await.insert(
+            sandbox_id,
+            tokio::time::Instant::now() + AUTO_PAUSE_PRE_CAPTURE_RETRY_DELAY,
+        );
     }
 
     /// Starts a background task that periodically evicts expired sandboxes.

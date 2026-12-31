@@ -900,6 +900,27 @@ pub struct CustomExtensionConfig {
     /// Timeout for custom extension HTTP calls, in milliseconds.
     #[config(default = 5000u64)]
     pub timeout_ms: u64,
+    /// Require the custom extension to approve pause, live snapshot, and fork
+    /// captures through `/sandbox-hook/pre-capture` before the source VM is
+    /// frozen. Default off; requires `url` when enabled.
+    #[config(default = false)]
+    pub pre_capture_check: bool,
+}
+
+impl CustomExtensionConfig {
+    fn validate(&self) -> Result<()> {
+        if self.pre_capture_check
+            && self
+                .url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            bail!("custom_extension.pre_capture_check requires custom_extension.url to be set");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -1332,6 +1353,7 @@ impl AppConfig {
 
     fn validate(&self) -> Result<()> {
         self.database.validate()?;
+        self.custom_extension.validate()?;
         self.snapshot.gc.validate()?;
         self.validate_pool_config()?;
         self.image.cache.gc.validate()?;
@@ -3146,5 +3168,26 @@ mod tests {
             err.to_string().contains("qpl.ublk_daemon_job_pool_size"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn validate_pre_capture_check_requires_extension_url() {
+        let mut config = AppConfig::default();
+        assert!(!config.custom_extension.pre_capture_check);
+        config.custom_extension.pre_capture_check = true;
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("custom_extension.pre_capture_check requires custom_extension.url"),
+            "unexpected error: {err}"
+        );
+
+        config.custom_extension.url = Some("  ".to_string());
+        assert!(config.validate().is_err());
+
+        config.custom_extension.url = Some("http://127.0.0.1:9090".to_string());
+        config
+            .validate()
+            .expect("pre-capture check accepts a configured extension url");
     }
 }

@@ -183,6 +183,9 @@ peer_discovery_refresh_interval_secs = 5
 # url = "http://127.0.0.1:9090"
 # Timeout in milliseconds for non-stop extension hook calls.
 # timeout_ms = 5000
+# Require POST /sandbox-hook/pre-capture approval before pause, snapshot, or
+# fork captures the source VM. Requires url; default off.
+# pre_capture_check = false
 
 [cluster]
 # Shared scheduler gRPC endpoint for node reporting and P2P peer discovery.

@@ -109,6 +109,7 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         sandboxes: RwLock::new(HashMap::new()),
         template_build_ids: RwLock::new(HashSet::new()),
         deletions: tokio::sync::Mutex::new(HashMap::new()),
+        auto_pause_retry_after: tokio::sync::Mutex::new(HashMap::new()),
         proxy_routes: RwLock::new(ProxyRouteTable::default()),
         next_proxy_route_version: AtomicU64::new(1),
         counters: Default::default(),
@@ -5125,6 +5126,93 @@ async fn auto_evict_expired_sandbox() -> anyhow::Result<()> {
     assert_metrics_values(&orchestrator, 2, 0, 0, 0, 0, 0).await;
     assert_proxy_not_found(&orchestrator, &to_pause.id).await?;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_pause_pre_capture_denial_backs_off_without_blocking_delete() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let pause_calls = Arc::new(StdMutex::new(0usize));
+    let pause_calls_for_hook = Arc::clone(&pause_calls);
+    behavior.set_on_operation(
+        MockOperation::Pause,
+        Arc::new(move || {
+            *pause_calls_for_hook
+                .lock()
+                .expect("pause call counter mutex poisoned") += 1;
+        }),
+    );
+    behavior.push_action(MockOperation::Pause, MockAction::FailPreCapture);
+    let orchestrator = make_orchestrator_without_background_with_factory(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(Arc::clone(&behavior)),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "pre-capture-backoff")]))
+        .await?;
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::Running], |metadata| {
+            metadata.expires_at = Some(std::time::UNIX_EPOCH);
+        })
+        .await?;
+
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    assert_eq!(
+        *pause_calls
+            .lock()
+            .expect("pause call counter mutex poisoned"),
+        1
+    );
+    let metadata = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should remain after denied auto-pause");
+    assert_eq!(metadata.state, SandboxState::Running);
+
+    assert!(orchestrator.evict_expired_sandboxes().await?.is_empty());
+    assert_eq!(
+        *pause_calls
+            .lock()
+            .expect("pause call counter mutex poisoned"),
+        1,
+        "retry backoff should skip the next automatic pause scan"
+    );
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&created.id)
+            .await?
+            .expect("sandbox should remain after backoff")
+            .state,
+        SandboxState::Running
+    );
+
+    orchestrator.delete_sandbox(created.id).await?;
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_pause_backoff_deadline_is_checked_at_use() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
+    let sandbox_id = SandboxId::new();
+
+    orchestrator.auto_pause_retry_after.lock().await.insert(
+        sandbox_id,
+        tokio::time::Instant::now() + Duration::from_secs(60),
+    );
+    assert!(orchestrator.auto_pause_deferred(sandbox_id).await);
+
+    orchestrator.auto_pause_retry_after.lock().await.insert(
+        sandbox_id,
+        tokio::time::Instant::now() - Duration::from_secs(1),
+    );
+    assert!(
+        !orchestrator.auto_pause_deferred(sandbox_id).await,
+        "an expired retry deadline must not defer the next scan"
+    );
     Ok(())
 }
 

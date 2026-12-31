@@ -23,7 +23,7 @@ use super::pool::{warm_stdio_paths, FirecrackerPool};
 use super::FirecrackerInstance;
 use crate::sandbox::config::MAX_EXTRA_DRIVES;
 use crate::sandbox::custom_extension::{
-    CustomExtensionClient, CustomExtensionHookGuard, CustomExtensionParams,
+    CustomExtensionClient, CustomExtensionHookGuard, CustomExtensionParams, PreCaptureOperation,
 };
 use crate::sandbox::overlaybd_snapshot::{
     canonicalized_runtime_owned_roots, capture_disk_snapshot,
@@ -337,6 +337,7 @@ impl SandboxBackend for FirecrackerSandbox {
     /// Pauses the VM and returns the paused state wrapped as a [`PausedSandboxState`].
     async fn pause(&mut self) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
         self.ensure_dirty_baseline_reliable()?;
+        self.ensure_pre_capture(PreCaptureOperation::Pause).await?;
         if self.has_writable_persistent_volumes() {
             let envd = self
                 .envd_instance
@@ -378,7 +379,11 @@ impl SandboxBackend for FirecrackerSandbox {
     ) -> SandboxCaptureResult<Vec<SandboxForkResult>> {
         // The capture seals writable volumes into their backings with memory.
         let snapshot = self
-            .capture_snapshot_with_mode(SnapshotId::generate(), MemoryCaptureMode::Sparse)
+            .capture_snapshot_with_mode(
+                SnapshotId::generate(),
+                MemoryCaptureMode::Sparse,
+                PreCaptureOperation::Fork,
+            )
             .await?;
         let mut common = self.launch.common().clone();
         common.sandbox.network_policy = self.current_network_policy.clone();
@@ -593,6 +598,14 @@ impl FirecrackerSandbox {
                 "sandbox dirty-memory baseline is poisoned after an incomplete clear or memory commit; stop and recreate the sandbox"
             )));
         }
+        Ok(())
+    }
+
+    async fn ensure_pre_capture(&self, operation: PreCaptureOperation) -> SandboxCaptureResult<()> {
+        let Some(guard) = self.resources.custom_extension_hook_guard.as_ref() else {
+            return Ok(());
+        };
+        guard.pre_capture(operation).await?;
         Ok(())
     }
 
@@ -941,15 +954,18 @@ impl FirecrackerSandbox {
     ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
         let compression = ConfigManager::global_config().effective_snapshot_publish_compression();
         let mode = MemoryCaptureMode::for_snapshot(placement, &compression);
-        self.capture_snapshot_with_mode(snapshot_id, mode).await
+        self.capture_snapshot_with_mode(snapshot_id, mode, PreCaptureOperation::Snapshot)
+            .await
     }
 
     async fn capture_snapshot_with_mode(
         &mut self,
         snapshot_id: SnapshotId,
         mode: MemoryCaptureMode,
+        operation: PreCaptureOperation,
     ) -> SandboxCaptureResult<Arc<SnapshotHandle>> {
         self.ensure_dirty_baseline_reliable()?;
+        self.ensure_pre_capture(operation).await?;
         let directory = Arc::new(create_snapshot_dir(&snapshot_id).await?);
         if self.has_writable_persistent_volumes() {
             let envd = self

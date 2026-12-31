@@ -478,6 +478,7 @@ Custom extension service configuration. When `url` is unset, the integration is 
 |-----|------|---------|-------------|
 | `url` | string | unset | HTTP base URL of the custom extension service. When set, AgentENV invokes sandbox lifecycle hooks under `POST {url}/sandbox-hook/*`. |
 | `timeout_ms` | integer | `5000` | Timeout for each custom extension HTTP call, in milliseconds. |
+| `pre_capture_check` | boolean | `false` | Require the extension to approve pause, live snapshot, and fork captures through `POST {url}/sandbox-hook/pre-capture` before the source VM is frozen. Requires `url` when enabled; see [Lifecycle Hooks](../concepts/custom-extension/lifecycle-hooks.md). |
 
 ## `[database]`
 

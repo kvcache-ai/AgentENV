@@ -23,6 +23,12 @@ info:
     for that sandbox. The in-place pause+resume performed during snapshot
     capture does not fire the stop hook and does not change the instance id.
 
+    When [custom_extension].pre_capture_check is enabled, the pre-capture hook
+    asks the extension to allow or decline each pause, live snapshot, and fork
+    capture attempt before the source VM is frozen. A 4xx response declines
+    that attempt; a 5xx response, timeout, or transport failure means approval
+    could not be obtained.
+
 paths:
   /sandbox-hook/start-fresh:
     post:
@@ -86,6 +92,30 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PatchCustomExtensionParamsHookResponse"
+
+  /sandbox-hook/pre-capture:
+    post:
+      operationId: sandboxPreCapture
+      summary: Invoked before pause, snapshot, or fork captures the source VM.
+      description: >-
+        Called before a pause (explicit, automatic timeout, or shutdown), live
+        snapshot, or fork captures the source VM, while the source is still
+        running. Only called when [custom_extension].pre_capture_check is
+        enabled. A 2xx response allows this attempt; a 4xx response declines
+        it; a 5xx response, timeout, or transport failure means approval could
+        not be obtained. Each capture attempt sends a fresh request, and the
+        extension should decide from its own state without calling back
+        synchronously into the locked sandbox operation. Explicit deletion does
+        not invoke this hook.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PreCaptureHookRequest"
+      responses:
+        "200":
+          description: Hook accepted; the capture attempt may proceed.
 
   /sandbox-hook/stop:
     post:
@@ -228,6 +258,32 @@ components:
       properties:
         customExtensionParams:
           $ref: "#/components/schemas/CustomExtensionParams"
+
+    PreCaptureHookRequest:
+      type: object
+      required:
+        - sandboxId
+        - teamId
+        - sandboxInstanceId
+        - operation
+      properties:
+        sandboxId:
+          type: string
+        teamId:
+          type: string
+          description: ID of the team that owns the sandbox.
+        sandboxInstanceId:
+          type: string
+          description: >-
+            Identifier of the running runtime instance the capture targets:
+            the value delivered by that instance's start-fresh / start-resume
+            hook. A resume starts a new instance; the in-place pause+resume
+            during snapshot capture keeps the same instance.
+        operation:
+          type: string
+          description: >-
+            The capture operation being requested: `pause`, `snapshot`, or
+            `fork`.
 
     StopHookRequest:
       type: object
