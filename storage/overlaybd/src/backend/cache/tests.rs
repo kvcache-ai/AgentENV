@@ -2866,9 +2866,22 @@ async fn test_runtime_capacity_shrink_background_gc_preserves_open_entries() {
     backend.set_capacity_bytes(0);
     backend.eviction_inner().await;
     assert_eq!(backend.stats().bytes_used, 4096);
+    let open_entry = backend
+        .get_cache_entry(&super::cache_key_digest("keep-open"))
+        .expect("open entry");
     drop(open);
-    backend.eviction_inner().await;
-    assert_eq!(backend.stats().bytes_used, 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            drop(open_entry.refill_eviction_barrier.write().await);
+            backend.eviction_inner().await;
+            if backend.stats().bytes_used == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("keep-open should be reclaimed once its read permits are released");
 }
 
 #[tokio::test]
@@ -4857,10 +4870,21 @@ async fn test_auto_eviction_skips_open_entry_holding_bytes_without_deadlock() {
     assert_eq!(entry_a.total_cached_bytes(), PAGE);
     assert_eq!(bytes_a[0], 0x11);
 
-    // Once bytes_a is dropped, Tier-2 eviction reclaims A normally.
+    // Once bytes_a is dropped (and any in-flight checkpoint worker releases its
+    // read permit), Tier-2 eviction reclaims A normally.
     drop(bytes_a);
-    backend.eviction_inner().await;
-    assert_eq!(entry_a.total_cached_bytes(), 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            drop(entry_a.refill_eviction_barrier.write().await);
+            backend.eviction_inner().await;
+            if entry_a.total_cached_bytes() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("open entry-a should be reclaimed once its read permits are released");
     drop(file_b);
     drop(file_a);
 }
@@ -4916,11 +4940,23 @@ async fn test_auto_eviction_skips_closed_entry_holding_bytes_without_deadlock() 
     assert_eq!(entry_a.total_cached_bytes(), PAGE);
     assert_eq!(bytes_a[0], 0x33);
 
-    // Once bytes_a is dropped, Tier-1 eviction reclaims closed-a normally.
+    // Once bytes_a is dropped (and any in-flight checkpoint worker releases its
+    // read permit), Tier-1 eviction reclaims closed-a normally.
     drop(bytes_a);
-    backend.eviction_inner().await;
-    assert!(backend
-        .get_cache_entry(&super::cache_key_digest("closed-a"))
-        .is_none());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            drop(entry_a.refill_eviction_barrier.write().await);
+            backend.eviction_inner().await;
+            if backend
+                .get_cache_entry(&super::cache_key_digest("closed-a"))
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("closed-a should be reclaimed once its read permits are released");
     drop(file_b);
 }
