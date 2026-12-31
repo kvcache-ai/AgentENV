@@ -1,17 +1,21 @@
 //! Host resources a running sandbox owns.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tracing::{debug, warn};
 
+use crate::cfg::ConfigManager;
 use crate::sandbox::custom_extension::CustomExtensionHookGuard;
 use crate::sandbox::network::SlotLease;
 use crate::sandbox::ublk::{
-    LocalStartupPrefetch, OverlaybdRuntimeHandle, SharedReadOnlyDevice, UblkDevice,
+    LocalStartupPrefetch, OverlaybdRuntimeHandle, SharedReadOnlyDevice, UblkCreateSpec, UblkDevice,
     UblkDeviceManager,
 };
+use crate::sandbox::SandboxCommonConfig;
+use crate::types::SandboxId;
 
 /// Every host resource acquired while starting a sandbox.
 ///
@@ -39,6 +43,72 @@ pub(crate) struct SandboxResources {
 }
 
 impl SandboxResources {
+    /// Open the shared read-only tools device when `tools_drive_version` is
+    /// published as an image; legacy ext4 tools drives need no device.
+    pub(crate) async fn prepare_tools_drive(&mut self, tools_drive_version: &str) -> Result<()> {
+        if self.tools_ublk_device.is_some() {
+            return Ok(());
+        }
+        let config = ConfigManager::global_config();
+        if let Some(image_config) =
+            crate::sandbox::resolve_tools_image(config, tools_drive_version).await?
+        {
+            self.tools_ublk_device = Some(
+                UblkDeviceManager::global()
+                    .get_or_create_shared_tools(&UblkCreateSpec {
+                        image_config,
+                        global_config: config.ublk.overlaybd.global_config_path.clone(),
+                        read_only_upper: false,
+                    })
+                    .await?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Symlink `link` to the tools drive: the shared device, or the legacy
+    /// ext4 file of `common.tools_drive_version`.
+    pub(crate) fn link_tools_drive(
+        &self,
+        common: &SandboxCommonConfig,
+        link: &Path,
+        sandbox_id: SandboxId,
+    ) -> Result<()> {
+        let tools_drive_path = match &self.tools_ublk_device {
+            Some(device) => Ok(device.device_path().to_path_buf()),
+            None => common.resolved_tools_drive_path(ConfigManager::global_config()),
+        }
+        .with_context(|| {
+            format!(
+                "resolve tools drive version '{}' for sandbox {sandbox_id}",
+                common.tools_drive_version
+            )
+        })?;
+        let tools_drive_path = std::fs::canonicalize(&tools_drive_path).with_context(|| {
+            format!(
+                "open tools drive version '{}' at {} for sandbox {sandbox_id}",
+                common.tools_drive_version,
+                tools_drive_path.display()
+            )
+        })?;
+        std::os::unix::fs::symlink(&tools_drive_path, link).with_context(|| {
+            format!(
+                "link tools drive version '{}' from {} to {} for sandbox {sandbox_id}",
+                common.tools_drive_version,
+                tools_drive_path.display(),
+                link.display()
+            )
+        })?;
+        debug!(
+            sandbox_id = %sandbox_id,
+            tools_drive_version = %common.tools_drive_version,
+            source = %tools_drive_path.display(),
+            destination = %link.display(),
+            "linked tools drive into sandbox work directory"
+        );
+        Ok(())
+    }
+
     /// Ask the startup prefetch reader to stop before the VM is stopped.
     pub(crate) fn cancel_startup_prefetch(&self) {
         if let Some(task) = self.startup_prefetch_task.as_ref() {

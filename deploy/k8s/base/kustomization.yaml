@@ -8,6 +8,7 @@ resources:
   - serviceaccount.yaml
   - role.yaml
   - rolebinding.yaml
+  - node-affinity-rbac.yaml
   - scheduler-service.yaml
   - scheduler-deployment.yaml
   - gateway-service.yaml
@@ -20,6 +21,9 @@ configMapGenerator:
   - name: agentenv-k8s-config
     files:
       - config/agentenv.toml
+  - name: agentenv-snapshot-gc
+    envs:
+      - config/snapshot-gc.env
   - name: scheduler-k8s-config
     files:
       - config/scheduler.json

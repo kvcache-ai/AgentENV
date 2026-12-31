@@ -89,12 +89,9 @@ func (e *InvalidError) Unwrap() error { return e.Err }
 // it, or with Build only that its services can be built, and writes warnings
 // to stderr.
 func Prepare(ctx context.Context, options Options) (*Plan, error) {
-	stdin, err := readStdin(options.ConfigPaths)
-	if err != nil {
-		return nil, err
-	}
+	var stdin []byte
 	var includes []string
-	project, err := load(ctx, options, stdin, true, &includes)
+	project, err := load(ctx, options, &stdin, true, &includes)
 	if err != nil {
 		return nil, &InvalidError{err}
 	}
@@ -113,7 +110,7 @@ func Prepare(ctx context.Context, options Options) (*Plan, error) {
 	}
 	// The same project with relative paths unresolved tells which paths the
 	// files spelled relative to the project.
-	unresolved, err := load(ctx, options, stdin, false, nil)
+	unresolved, err := load(ctx, options, &stdin, false, nil)
 	if err != nil {
 		return nil, &InvalidError{err}
 	}
@@ -128,20 +125,21 @@ func Prepare(ctx context.Context, options Options) (*Plan, error) {
 	return plan(project)
 }
 
-// readStdin buffers a "-" Compose file, which both loads read from os.Stdin.
-func readStdin(paths []string) ([]byte, error) {
+func configPathsUseStdin(paths []string) bool {
 	for _, path := range paths {
 		if path == "-" {
-			return io.ReadAll(os.Stdin)
+			return true
 		}
 	}
-	return nil, nil
+	return false
 }
 
 // load follows buildProjectOptions and postProcessProject in Docker Compose's
 // internal/projectloader/loader.go and the environment resolution of
 // WithServices in cmd/compose/compose.go. Remote resources are not loaded.
-func load(ctx context.Context, options Options, stdin []byte, resolvePaths bool, includes *[]string) (*types.Project, error) {
+// stdin buffers a "-" Compose file the first time the resolved options need
+// it, so both loads and the build source can replay the same bytes.
+func load(ctx context.Context, options Options, stdin *[]byte, resolvePaths bool, includes *[]string) (*types.Project, error) {
 	envFiles := options.EnvFiles
 	if len(envFiles) == 0 {
 		// Docker Compose's --env-file defaults to COMPOSE_ENV_FILES.
@@ -172,6 +170,20 @@ func load(ctx context.Context, options Options, stdin []byte, resolvePaths bool,
 	if err != nil {
 		return nil, err
 	}
+	var content []byte
+	if stdin != nil {
+		content = *stdin
+		if content == nil && configPathsUseStdin(projectOptions.ConfigPaths) {
+			content, err = io.ReadAll(os.Stdin)
+			if err != nil {
+				return nil, err
+			}
+			if content == nil {
+				content = []byte{}
+			}
+			*stdin = content
+		}
+	}
 	if includes != nil {
 		// Only includes declared by the loaded files report an event.
 		projectOptions.WithListeners(func(event string, metadata map[string]any) {
@@ -192,7 +204,7 @@ func load(ctx context.Context, options Options, stdin []byte, resolvePaths bool,
 		defer logrus.SetOutput(os.Stderr)
 	}
 	var project *types.Project
-	err = withStdin(stdin, func() (err error) {
+	err = withStdin(content, func() (err error) {
 		project, err = projectOptions.LoadProject(ctx)
 		return err
 	})

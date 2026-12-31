@@ -298,14 +298,15 @@ pub(super) async fn load(
                 let offset = e & OFFSET_MASK;
                 let zero = e & 1 != 0;
                 ensure!(!zero || version == 3, "zero cluster in QCOW2 v2");
+                ensure!(
+                    offset != 0 || e & COPIED == 0,
+                    "invalid QCOW2 COPIED flag without cluster offset"
+                );
                 if offset != 0 {
                     ensure!(
                         offset.is_multiple_of(cluster),
                         "unaligned QCOW2 data cluster"
                     );
-                    if !extended {
-                        within(offset, cluster, file_size)?;
-                    }
                 }
                 if extended {
                     ensure!(!zero, "reserved QCOW2 extended L2 zero flag");
@@ -321,11 +322,16 @@ pub(super) async fn load(
                     continue;
                 }
                 ensure!(offset != 0 || zero, "invalid empty QCOW2 data descriptor");
+                let length = (virtual_size - guest).min(cluster);
+                if !zero {
+                    // A sparse final host cluster may end at the mapped virtual EOF.
+                    within(offset, length, file_size)?;
+                }
                 push_mapping(
                     &mut mappings,
                     SegmentMapping::new(
                         guest / 512,
-                        ((virtual_size - guest).min(cluster) / 512) as u32,
+                        (length / 512) as u32,
                         if zero {
                             NO_PHYSICAL_OFFSET
                         } else {

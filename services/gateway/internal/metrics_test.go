@@ -14,8 +14,19 @@ func TestGatewayRouteLabelIncludesV2Sandboxes(t *testing.T) {
 	}
 }
 
-func TestGatewayRouteLabelSandboxActions(t *testing.T) {
+func TestGatewayRouteLabelSandboxRoutes(t *testing.T) {
 	cases := map[string]string{
+		"/sandboxes/abc/timeout":                 "/sandboxes/{sandbox_id}/timeout",
+		"/sandboxes/abc/connect/":                "/sandboxes/{sandbox_id}/connect",
+		"/v2/sandboxes/abc/connect":              "/v2/sandboxes/{sandbox_id}/connect",
+		"/images":                                "/images",
+		"/images/":                               "/images",
+		"/images/other":                          "unmatched",
+		"/sandboxes//timeout":                    "unmatched",
+		"/v2/sandboxes//connect":                 "unmatched",
+		"/v2/sandboxes/abc/timeout":              "unmatched",
+		"/sandboxes/abc/connect/other":           "unmatched",
+		"/nodes/node-a/sandboxes":                "/nodes/{node_id}/sandboxes",
 		"/sandboxes/abc/pause":                   "/sandboxes/{sandbox_id}/pause",
 		"/sandboxes/abc/resume":                  "/sandboxes/{sandbox_id}/resume",
 		"/sandboxes/abc/fork":                    "/sandboxes/{sandbox_id}/fork",
@@ -24,6 +35,14 @@ func TestGatewayRouteLabelSandboxActions(t *testing.T) {
 	for path, want := range cases {
 		if got := gatewayRouteLabel(path); got != want {
 			t.Fatalf("gatewayRouteLabel(%q) = %q, want %q", path, got, want)
+		}
+		if got := gatewayUpstreamRouteLabel(routeSourceSchedule, path); got != want {
+			t.Fatalf("upstream control-plane label for %q = %q, want %q", path, got, want)
+		}
+		for _, source := range []routeSource{routeSourceHost, routeSourceHeader} {
+			if got := gatewayUpstreamRouteLabel(source, path); got != "/proxy/*" {
+				t.Fatalf("upstream %s label for %q = %q, want /proxy/*", source, path, got)
+			}
 		}
 	}
 }

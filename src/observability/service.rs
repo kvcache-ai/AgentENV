@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
-use tokio::sync::broadcast;
+use chrono::{DateTime, Utc};
+use tokio::sync::{broadcast, watch};
 
 use crate::orchestrator::{Orchestrator, SandboxLifecycleEvent};
 
@@ -10,6 +11,12 @@ use super::host::HostMetricsCollector;
 use super::machine::detect_machine_info;
 use super::{MachineInfo, NodeMetricsSnapshot, NodeSnapshot};
 use crate::identity::NodeIdentity;
+
+#[derive(Clone, Copy)]
+pub(super) struct NodeAdmission {
+    pub(super) draining: bool,
+    pub(super) changed_at: DateTime<Utc>,
+}
 
 /// Projects node-level observability responses from precomputed inputs.
 ///
@@ -24,6 +31,7 @@ use crate::identity::NodeIdentity;
 pub struct ObservabilityService {
     orchestrator: Arc<Orchestrator>,
     identity: NodeIdentity,
+    admission: watch::Sender<NodeAdmission>,
     machine_info: MachineInfo,
     host_metrics: HostMetricsCollector,
     pending_cpu_config: Arc<Mutex<Option<String>>>,
@@ -49,12 +57,41 @@ impl ObservabilityService {
         Self {
             orchestrator,
             identity,
+            admission: watch::Sender::new(NodeAdmission {
+                draining: false,
+                changed_at: Utc::now(),
+            }),
             machine_info,
             host_metrics,
             pending_cpu_config: Arc::new(Mutex::new(cpu_config_json)),
             cluster_cpu_config: cluster_cpu_arc,
             p2p_endpoint,
         }
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.admission.borrow().draining
+    }
+
+    pub(crate) fn set_draining(&self, draining: bool) {
+        // Wake the heartbeat task only on transitions, including when a
+        // previous heartbeat is still in flight.
+        if self.admission.send_if_modified(|current| {
+            if current.draining == draining {
+                return false;
+            }
+            *current = NodeAdmission {
+                draining,
+                changed_at: Utc::now(),
+            };
+            true
+        }) {
+            tracing::info!(node_id = self.node_id(), draining, "node admission changed");
+        }
+    }
+
+    pub(super) fn subscribe_draining(&self) -> watch::Receiver<NodeAdmission> {
+        self.admission.subscribe()
     }
 
     pub fn take_cpu_config_json(&self) -> Option<String> {
@@ -92,7 +129,10 @@ impl ObservabilityService {
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
 
+        let admission = *self.admission.borrow();
         Ok(NodeSnapshot {
+            draining: admission.draining,
+            status_changed_at: admission.changed_at,
             version: self.identity.version.clone(),
             commit: self.identity.commit.clone(),
             node_id: self.identity.id.clone(),
@@ -137,7 +177,7 @@ impl ObservabilityService {
 mod tests {
     use super::*;
     use crate::orchestrator::{FileBackedSandboxPersister, InMemoryMetadataStore, Orchestrator};
-    use crate::sandbox::FirecrackerSandboxFactory;
+    use crate::sandbox::SandboxFactory;
     use crate::virtualization::VirtualizationMode;
 
     // Issue ③ / R5 (#341 maintainer review): a real node's admin /nodes must
@@ -150,7 +190,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let orchestrator = Orchestrator::new(
             InMemoryMetadataStore::new(),
-            FirecrackerSandboxFactory::new(),
+            SandboxFactory::new(),
             FileBackedSandboxPersister::new(tmp.path().to_path_buf(), VirtualizationMode::Kvm),
         )
         .await

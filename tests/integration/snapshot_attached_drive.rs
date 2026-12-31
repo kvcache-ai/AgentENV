@@ -1,3 +1,4 @@
+use agentenv::snapshot::mock::wait_for_startup_recording;
 use agentenv::snapshot::SnapshotPlacement;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -197,7 +198,7 @@ async fn publish_capture(
         },
         runtime_versions: SnapshotRuntimeVersions {
             kernel_version: "test-kernel".to_string(),
-            firecracker_version: "test-firecracker".to_string(),
+            vmm_version: "test-firecracker".to_string(),
             envd_version: "test-envd".to_string(),
             tools_drive_version: ConfigManager::global_config()
                 .resolved_tools_version()
@@ -211,6 +212,7 @@ async fn publish_capture(
 
     Ok(snapshot_manager
         .publish_snapshot(
+            agentenv::types::DEFAULT_TEAM_ID,
             captured,
             agentenv::snapshot::SnapshotPlacement::Distributed,
             Some(SnapshotAlias::parse(alias)?),
@@ -236,7 +238,14 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
     config.mem_size_mib = 512;
     for name in ["data", "archive"] {
         let volume = volumes
-            .create(name.to_owned(), VolumeMode::Exclusive, None, None, 1024)
+            .create(
+                agentenv::types::DEFAULT_TEAM_ID,
+                name.to_owned(),
+                VolumeMode::Exclusive,
+                None,
+                None,
+                1024,
+            )
             .await?;
         let image_config = volumes
             .local_backing(&volume)
@@ -461,14 +470,15 @@ async fn capture_export_failure_keeps_restacked_runtime_usable() -> Result<()> {
     assert_eq!(overlaybd_lower_count(&rootfs_config)?, lower_count + 1);
     fs::remove_file(drive_output)?;
     assert_eq!(sandbox.run_command("true", &[]).await?.exit_code, 0);
-    drop(
+    wait_for_startup_recording(
         SandboxBackend::snapshot(
             &mut sandbox,
             agentenv::snapshot::SnapshotId::generate(),
             SnapshotPlacement::Distributed,
         )
         .await?,
-    );
+    )
+    .await?;
     sandbox.stop().await?;
     Ok(())
 }
@@ -505,14 +515,15 @@ async fn parallel_drive_capture_failure_keeps_empty_drive_unchanged() -> Result<
     assert_eq!(good_lowers, initial_lowers);
     assert!(!error.is_terminal(), "{error:#}");
     fs::remove_file(broken_output)?;
-    drop(
+    wait_for_startup_recording(
         SandboxBackend::snapshot(
             &mut sandbox,
             agentenv::snapshot::SnapshotId::generate(),
             SnapshotPlacement::Distributed,
         )
         .await?,
-    );
+    )
+    .await?;
     sandbox.stop().await?;
     Ok(())
 }
@@ -547,14 +558,15 @@ async fn forked_drive_snapshots_survive_parent_and_child_backend_drop() -> Resul
         )
         .await?;
     assert_eq!(output.exit_code, 0);
-    drop(
+    wait_for_startup_recording(
         SandboxBackend::snapshot(
             &mut parent,
             agentenv::snapshot::SnapshotId::generate(),
             SnapshotPlacement::Distributed,
         )
         .await?,
-    );
+    )
+    .await?;
     let child_storage = tempdir()?;
     let child_storage_root = child_storage.path().to_path_buf();
     let mut children = SandboxBackend::fork(
@@ -582,32 +594,35 @@ async fn forked_drive_snapshots_survive_parent_and_child_backend_drop() -> Resul
         )
         .await?;
     assert_eq!(output.exit_code, 0);
-    drop(
+    wait_for_startup_recording(
         SandboxBackend::snapshot(
             &mut parent,
             agentenv::snapshot::SnapshotId::generate(),
             SnapshotPlacement::Distributed,
         )
         .await?,
-    );
-    drop(
+    )
+    .await?;
+    wait_for_startup_recording(
         child
             .snapshot(
                 agentenv::snapshot::SnapshotId::generate(),
                 SnapshotPlacement::Distributed,
             )
             .await?,
-    );
+    )
+    .await?;
     parent.stop().await?;
     drop(parent);
-    drop(
+    wait_for_startup_recording(
         child
             .snapshot(
                 agentenv::snapshot::SnapshotId::generate(),
                 SnapshotPlacement::Distributed,
             )
             .await?,
-    );
+    )
+    .await?;
 
     let paused = child.pause().await?;
     child.stop().await?;
@@ -668,7 +683,7 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
     .await?;
 
     let loaded_snapshot = snapshot_manager
-        .get(&alias)
+        .get(agentenv::types::Scope::DEFAULT_TEAM, &alias)
         .await?
         .ok_or_else(|| anyhow!("snapshot should exist"))?;
     assert_committed_attached_drive_metadata(
@@ -691,13 +706,14 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
     sandbox.stop().await?;
 
     let runnable = snapshot_manager
-        .load_runnable(&alias)
+        .load_runnable(agentenv::types::Scope::DEFAULT_TEAM, &alias)
         .await?
         .ok_or_else(|| anyhow!("base runnable snapshot should exist"))?;
     let derived_id = SnapshotId::generate();
     builder
         .build_from_snapshot_and_publish(
             &snapshot_manager,
+            agentenv::types::DEFAULT_TEAM_ID,
             TemplateBuildSpec::new()
                 .alias(derived_alias.clone())
                 .resources(1, 128)
@@ -708,7 +724,7 @@ async fn attached_overlaybd_drive_is_visible_on_snapshot_based_build() -> Result
         .await?;
 
     let derived = snapshot_manager
-        .get(&derived_alias)
+        .get(agentenv::types::Scope::DEFAULT_TEAM, &derived_alias)
         .await?
         .ok_or_else(|| anyhow!("derived snapshot should exist"))?;
     assert_committed_attached_drive_metadata(
@@ -760,7 +776,7 @@ async fn writable_attached_overlaybd_drive_preserves_metadata_and_mount_mode() -
     .await?;
 
     let committed = snapshot_manager
-        .get(&alias)
+        .get(agentenv::types::Scope::DEFAULT_TEAM, &alias)
         .await?
         .ok_or_else(|| anyhow!("snapshot should exist"))?;
     assert_committed_attached_drive_metadata(
@@ -830,7 +846,7 @@ async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<(
     publish_capture(&snapshot_manager, &base_alias, captured).await?;
 
     let runnable = snapshot_manager
-        .load_runnable(&base_alias)
+        .load_runnable(agentenv::types::Scope::DEFAULT_TEAM, &base_alias)
         .await?
         .ok_or_else(|| anyhow!("base snapshot should exist"))?;
     let launch_config = SandboxLaunchConfig {
@@ -855,7 +871,7 @@ async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<(
     publish_capture(&snapshot_manager, &first_alias, captured).await?;
 
     let runnable = snapshot_manager
-        .load_runnable(&first_alias)
+        .load_runnable(agentenv::types::Scope::DEFAULT_TEAM, &first_alias)
         .await?
         .ok_or_else(|| anyhow!("first snapshot should exist"))?;
     let manifest = runnable.manifest.runtime_manifest();
@@ -896,7 +912,7 @@ async fn launch_time_attached_drive_keeps_its_slot_across_captures() -> Result<(
         let second_alias = unique_alias_for_test("launch_drive_second");
         publish_capture(&snapshot_manager, &second_alias, captured).await?;
         let runnable = snapshot_manager
-            .load_runnable(&second_alias)
+            .load_runnable(agentenv::types::Scope::DEFAULT_TEAM, &second_alias)
             .await?
             .ok_or_else(|| anyhow!("second snapshot should exist"))?;
         assert_eq!(

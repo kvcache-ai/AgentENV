@@ -1,5 +1,6 @@
 mod address_plan;
 mod egress_proxy;
+mod host_dns;
 mod iptables_util;
 mod manager;
 mod policy;
@@ -16,7 +17,7 @@ pub use policy::{
     BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy,
     ALL_INTERNET_TRAFFIC_CIDR,
 };
-pub(crate) use slot::Slot;
+pub(crate) use slot::{GuestIpv4, Slot};
 
 pub(crate) const MAX_SLOTS: usize = crate::cfg::network::NETWORK_MAX_SLOTS;
 const NETNS_PREFIX: &str = "agentenv-ns-";

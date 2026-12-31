@@ -24,6 +24,9 @@ home_path = "/var/lib/aenv"
 virtualization_mode = "kvm"
 
 [firecracker]
+# Cold boots only. Disabling reporting can increase host memory consumption.
+free_page_reporting = true
+
 # Use an existing Firecracker executable instead of downloading one. It must
 # be a readable, non-empty, executable regular file.
 # binary_path = "/opt/agentenv/bin/firecracker"
@@ -48,6 +51,35 @@ socket_poll_ms = 1
 # Enable stdout/stderr capture and firecracker.log. Supported levels are Error,
 # Warning, Info, Debug, and Trace; unset or empty disables all Firecracker logs.
 # Setting serial_dir alone does not enable logging.
+# log_level = "Info"
+
+[qemu]
+# Optional QEMU backend, selected per cold start with `backend = "qemu"`.
+# Its runtime and q35 kernel are downloaded when a QEMU sandbox first starts.
+# The runtime must keep its share/qemu firmware directory beside bin/.
+# binary_path = "/opt/qemu/bin/qemu-system-x86_64"
+# kernel_image_path = "/opt/agentenv/vmlinux-q35.bin"
+
+# Complete kernel command line passed to Linux guests. root, init, and the
+# per-boot network/extra arguments are appended by AgentENV.
+boot_args = "console=ttyS0 reboot=k panic=1 mitigations=off page_reporting.page_reporting_order=6"
+
+# Prefix allowlist for cold-start request extraBootArgs. Empty means none.
+# allowed_extra_boot_args_prefixes = ["aenv-custom."]
+
+# Maximum QMP-socket wait in seconds.
+socket_timeout_secs = 10
+# QMP-socket polling interval in milliseconds.
+socket_poll_ms = 10
+
+# Per-sandbox work directories contain the QMP socket, local logs, and writable
+# OverlayBD upper layers. When enabled, QEMU logs persist separately by sandbox ID.
+# work_dir = "$AENV_HOME/qemu-work"
+# serial_dir = "$AENV_HOME/logs/serial"
+
+# Enable persistent QEMU console and error logs under serial_dir. Supported
+# levels are Error, Warning, Info, Debug, and Trace; unset or empty keeps logs
+# in the ephemeral work directory.
 # log_level = "Info"
 
 [kernel]
@@ -160,6 +192,14 @@ peer_discovery_refresh_interval_secs = 5
 # DNS suffixes accepted for host-based routes such as
 # {port}-{sandboxID}.{domain}. The first entry is advertised to clients.
 domains = []
+
+[network]
+# Resolver advertised to guests through the kernel boot arguments.
+# "auto" advertises the first permitted IPv4 node resolver, or 8.8.8.8
+# if none qualifies. Guest DNS fails if that fallback is blocked.
+# A fixed resolver must be a non-loopback, nonzero IPv4 unicast address
+# outside the denied CIDRs, internal pools, and fixed VM link.
+guest_dns_server = "auto"
 
 [network.egress]
 # Destinations denied before per-sandbox allowOut/denyOut rules are evaluated.
@@ -293,29 +333,26 @@ ublk_daemon_job_pool_size = 1024
 # through a pre-faulted bounce buffer.
 direct_decompress = true
 
-# Optional for OSS and POSIX backends: record the guest's startup memory pages once per snapshot
-# at publish time (a short local re-resume on the capture node, ~10s budget),
-# store a tiny v4 page manifest, and prefetch the listed positions
-# concurrently on cold resume. Pages not yet prefetched fall back to the
-# normal on-demand path immediately. `consume_enabled` only gates resume-side
-# consumption so A/B runs can compare the same snapshot with/without it;
-# `consume_timeout_secs` bounds a manifest's queueing plus local or remote reads.
-# [snapshot.memory_startup_pack]
-# enabled = false
+# For OSS and POSIX snapshots, briefly resume a temporary VM on the capture
+# node to record the memory pages it reads during startup.
+[snapshot.memory_startup_pack]
+enabled = true
 # record_min_window_ms = 200
 # record_quiet_ms = 300
 # record_max_window_ms = 2000
 # record_budget_secs = 10
 # max_pack_bytes = 1073741824
-# consume_enabled = false
+# Prefetch recorded pages on resume. Missing pages are read on demand.
+consume_enabled = true
 # consume_timeout_secs = 30
 
 [snapshot.gc]
 # Periodically reclaim retired snapshots and unreferenced shared layers in the
 # background on processes hosting an embedded metadata server (single-node
 # server, direct-PostgreSQL nodes, or standalone `server metadata serve`).
-# Multi-node PostgreSQL deployments coordinate via a PostgreSQL advisory lock.
-enabled = false
+# PostgreSQL elects one scheduler per database, including across service replicas.
+# Keep GC off during partial legacy imports until every shared reference is in SQL.
+enabled = true
 # Seconds between background GC sweeps (300 = 5 minutes).
 interval_secs = 300
 # Maximum retired snapshots / released heads processed per sweep.
@@ -436,10 +473,10 @@ fill_concurrency = 4
 # snapshot copies dirty memory into a new layer. At most 16 run at once.
 capture_concurrency = 4
 
-# Opt-in: clear Firecracker KVM dirty-page tracking after committing memory
-# snapshot baselines so subsequent snapshots export only incremental deltas.
-# Enable with AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true.
-# clear_dirty_pages = false
+# Clear Firecracker KVM dirty bits after committing a memory baseline so
+# subsequent snapshots can export only pages changed since the last clear.
+# Disable with AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=false.
+clear_dirty_pages = true
 
 # Skip one incremental CLEAR when at least this fraction of dirty pages in
 # (0.0, 1.0] overlaps with the previous cleared capture.
@@ -470,7 +507,7 @@ max_inflight_blocks = 16
 # Per-node cap, including preparation, publication, and cleanup. Excess starts return 429.
 max_concurrent_builds = 4
 # The first Dockerfile build prepares a reusable builder template (`aenv-builder-<hash>`).
-# Each build mounts its own clone of the shared cache volume (`aenv-buildkit-cache`).
+# Each build mounts its own clone of its team's cache volume (`aenv-buildkit-cache`).
 builder_image = "docker.io/moby/buildkit:v0.33.0"
 builder_cpu_count = 16
 builder_memory_mb = 32768

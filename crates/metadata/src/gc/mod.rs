@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::db::DatabasePool;
 use crate::MetaServer;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,17 +61,29 @@ impl MetaServer {
             "background snapshot GC enabled"
         );
         tokio::spawn(async move {
+            let postgres = matches!(server.database, DatabasePool::Postgres(_));
+            let mut scheduler = None;
             loop {
-                let wait = interval.saturating_add(gc_jitter(interval));
+                let tick = async {
+                    if postgres && scheduler.is_none() {
+                        match server.database.try_gc_scheduler().await {
+                            Ok(conn) => scheduler = conn,
+                            Err(error) => tracing::warn!(%error, "GC scheduler election failed"),
+                        }
+                    }
+                    // A new owner waits a full interval before its first sweep.
+                    tokio::time::sleep(interval.saturating_add(gc_jitter(interval))).await;
+                    !postgres || scheduler.is_some()
+                };
                 tokio::select! {
                     biased;
                     _ = stop.wait_for(|stopped| *stopped) => break,
-                    _ = tokio::time::sleep(wait) => {}
+                    ready = tick => if !ready { continue },
                 }
                 if *stop.borrow() {
                     break;
                 }
-                match server.collect_garbage(limit).await {
+                match server.collect_garbage_on(limit, scheduler.as_mut()).await {
                     Ok(report) if report != GcReport::default() => {
                         tracing::info!(
                             reaped_snapshots = report.reaped_snapshots,
@@ -81,6 +94,7 @@ impl MetaServer {
                     }
                     Ok(_) => {}
                     Err(error) => {
+                        scheduler = None;
                         tracing::warn!(error = %error, "background snapshot GC sweep failed");
                     }
                 }

@@ -12,7 +12,9 @@ scheduler and forwards data-plane requests to the owning node's proxy surface.
 Current entrypoints:
 
 - `ANY /proxy`
+- `ANY /proxy/`
 - `ANY /proxy/{*proxy_path}`
+- `/health` and `/metrics` with sandbox routing headers
 - Any otherwise unmatched path that carries sandbox routing headers
 - Host-based sandbox proxy requests when `[sandbox_proxy].domains` is configured:
   `{port}-{sandboxID}.{domain}`
@@ -42,6 +44,7 @@ Validation:
 
 - Sandbox ID must be a valid UUID format.
 - Target port must parse as `u16` and be greater than `0`.
+- A partial header route returns HTTP 400.
 
 Authorization is evaluated by the owning runtime after route parsing:
 
@@ -60,7 +63,9 @@ envd requests with no credential, to the owning runtime. The runtime has the
 sandbox metadata needed to apply the policy and performs the authoritative
 token validation.
 
-Host-based routing derives both fields from `Host`. The configured domain must
+The runtime selects a single sandbox ID and port for authentication and
+forwarding. A matching sandbox `Host` takes precedence over routing headers,
+including on explicit `/proxy` paths. The configured domain must
 match exactly after lowercase normalization and optional trailing-dot removal.
 Sandbox IDs in host routes must be valid UUIDs and the target port must fit in
 `u16`.
@@ -128,20 +133,23 @@ Race protections:
 
 ### Path and Query
 
-- `/proxy` forwards to upstream `/`
-- `/proxy/{*proxy_path}` forwards raw URI path suffix after `/proxy`
-- Header-routed fallback requests forward the original request path
-- Host-based requests forward the original request path
-- Query string is forwarded unchanged
+- Host routing preserves the entire path through the gateway and runtime,
+  including a leading `/proxy` segment.
+- For header routing, the gateway adds `/proxy` only when absent. The runtime
+  strips one explicit `/proxy` segment and forwards the raw suffix. Both
+  `/proxy` and `/proxy/` reach `/`. Unprefixed requests sent directly to
+  the runtime's header fallback keep their original path.
+- Both modes preserve the query string.
 
 Important details:
 
 - Percent-encoded path segments are preserved.
 - Repeated leading slashes are preserved.
-  - Example: `/proxy//api` forwards as `//api`
-- Host-based proxy routing runs before Axum route matching. When a configured
-  sandbox proxy host is used, the request is data-plane traffic even if its path
-  resembles a control-plane API.
+  - With header routing, `/proxy//api` forwards as `//api`.
+- A configured sandbox host selects the data plane even when the path matches
+  a control-plane API. Header routing preserves matched control-plane routes.
+- Without a sandbox host, `/health` and `/metrics` are local only when no
+  routing headers are present.
 
 ### Header Handling
 
@@ -157,8 +165,10 @@ Sandbox credential handling:
 - `e2b-traffic-access-token` is stripped before forwarding.
 - A successfully validated secure-envd `X-Access-Token` is forwarded to envd;
   otherwise that header is stripped.
-- A value matching the platform `X-API-Key` is stripped; other values are
-  forwarded as application headers.
+- An `X-API-Key` or `X-Admin-Token` header that carries the admin key or a
+  team API key is stripped, whether or not the request authenticates; other
+  values are forwarded as application headers. Only values with the team-key
+  prefix `e2b_` are looked up in the catalog.
 
 Hop-by-hop headers are stripped on both request and response paths, including:
 

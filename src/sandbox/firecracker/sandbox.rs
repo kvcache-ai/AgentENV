@@ -10,7 +10,7 @@ use nix::libc;
 use nix::unistd::Pid;
 use overlaybd::config::OverlaybdCompactOutput;
 use tempfile::TempDir;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
 use super::clear_policy::ClearPolicy;
@@ -28,6 +28,7 @@ use crate::sandbox::custom_extension::{
 use crate::sandbox::overlaybd_snapshot::{
     canonicalized_runtime_owned_roots, capture_disk_snapshot,
 };
+use crate::sandbox::startup_pack::{finish_recording, prepare_recording, wait_for_recording};
 use crate::snapshot::{
     SnapshotAttachedDriveArtifacts, SnapshotRuntimeManifest, FIRECRACKER_BACKEND,
 };
@@ -41,7 +42,10 @@ use crate::sandbox::backend::{
     SandboxForkResult, SandboxForkSpec, SandboxForkSpecs, SandboxRuntimeInfo,
 };
 use crate::sandbox::envd::EnvdInstance;
-use crate::sandbox::extra_drive::{prepare_extra_drives, DriveMount, ExtraDrivePrepareMode};
+use crate::sandbox::extra_drive::{
+    build_drives_boot_arg, mounts_after_boot, prepare_extra_drives, DriveMount,
+    ExtraDrivePrepareMode,
+};
 use crate::sandbox::guest_volumes;
 use crate::sandbox::memory_snapshot::{
     advance_runtime_memory_baseline, capture_memory_snapshot, save_paused_memory,
@@ -857,27 +861,8 @@ impl FirecrackerSandbox {
     }
 
     async fn prepare_tools_drive(&mut self) -> Result<()> {
-        if self.resources.tools_ublk_device.is_some() {
-            return Ok(());
-        }
-        let config = ConfigManager::global_config();
-        if let Some(image_config) = crate::sandbox::resolve_tools_image(
-            config,
-            &self.launch.common().sandbox.tools_drive_version,
-        )
-        .await?
-        {
-            self.resources.tools_ublk_device = Some(
-                UblkDeviceManager::global()
-                    .get_or_create_shared_tools(&UblkCreateSpec {
-                        image_config,
-                        global_config: config.ublk.overlaybd.global_config_path.clone(),
-                        read_only_upper: false,
-                    })
-                    .await?,
-            );
-        }
-        Ok(())
+        let version = &self.launch.common().sandbox.tools_drive_version;
+        self.resources.prepare_tools_drive(version).await
     }
 
     /// Wait for the sandbox to be fully ready.
@@ -1021,10 +1006,7 @@ impl FirecrackerSandbox {
                 let config =
                     Self::snapshot_config_from_manifest(snapshot.runtime_manifest(), common);
                 snapshot.set_startup_recording(StartupRecording::spawn_with_capture_lease(
-                    super::startup_pack::record_startup_pack(
-                        config,
-                        directory.path().to_path_buf(),
-                    ),
+                    Self::record_startup_pack(config, directory.path().to_path_buf()),
                     directory,
                 ));
             }
@@ -1035,6 +1017,47 @@ impl FirecrackerSandbox {
             Ok(snapshot) => Ok(snapshot),
             Err(error) => Err(self.recover_capture_error(error).await),
         }
+    }
+
+    async fn record_startup_pack(
+        mut config: FirecrackerSnapshotConfig,
+        snapshot_dir: PathBuf,
+    ) -> Option<PathBuf> {
+        let recording_config = prepare_recording(
+            &config.mem_overlaybd_config.image_config_path,
+            &snapshot_dir,
+        )
+        .await?;
+        config.mem_overlaybd_config.image_config_path = recording_config.clone();
+        config.pack_recording = true;
+
+        let succeeded = Self::run_recording_vm(&config).await;
+        finish_recording(&snapshot_dir, &recording_config, succeeded).await
+    }
+
+    async fn run_recording_vm(config: &FirecrackerSnapshotConfig) -> bool {
+        let mut vm = match Self::from_snapshot_config(config, SandboxId::new(), None) {
+            Ok(vm) => vm,
+            Err(error) => {
+                warn!(%error, "startup pack: build recording VM failed");
+                return false;
+            }
+        };
+        let succeeded = if let Err(error) = vm.start_nowait().await {
+            warn!(%error, "startup pack: recording VM start failed");
+            false
+        } else if let Some(dev_id) = vm.dedicated_mem_device_id() {
+            wait_for_recording(dev_id).await
+        } else {
+            warn!("startup pack: recording VM has no dedicated memory device");
+            false
+        };
+        // Even a failed start can leave a process or dedicated device to reclaim.
+        match vm.stop_and_wait().await {
+            Ok(()) => info!("startup pack: recording VM stopped"),
+            Err(error) => warn!(%error, "startup pack: recording VM stop failed"),
+        }
+        succeeded
     }
 
     fn snapshot_common_with_storage(
@@ -1266,6 +1289,8 @@ impl FirecrackerSandbox {
                 volume_drive_slots: self.launch.common().volume_drive_slots,
                 physical_extra_drive_count,
                 memory_startup_pack: None,
+                guest_os: crate::types::GuestOs::default(),
+                boot_args: None,
             };
             Ok((
                 manifest,
@@ -1524,43 +1549,6 @@ fn rootfs_and_extra_drive_image_config_paths(common: &FirecrackerCommonConfig) -
             .map(|drive| drive.image_config_path().to_path_buf()),
     );
     paths
-}
-
-/// Read-only drives in writable reserved slots, such as read-only volumes,
-/// would have their superblock written by init's default mount. They are
-/// mounted `ro,noload` through envd after boot instead, as on snapshot launches.
-fn mounts_after_boot(drive: &ExtraDrive) -> bool {
-    drive.uses_reserved_slot() && drive.read_only()
-}
-
-/// Build the `agentenv_drives=vdc:/mnt/data,vdd:/mnt/logs:sub/path` boot arg
-/// for extra drives that init mounts. Returns `None` if there are none.
-/// Drive letter mapping: vda = tools drive, vdb = user image, vdc = first extra drive.
-/// Each entry is `vd<letter>:<mountPath>[:<subPath>]`, with optional
-/// Kubernetes-style `subPath` semantics. API validation rejects `:` in both
-/// `mountPath` and `subPath`, so the `:` separators are unambiguous.
-fn build_drives_boot_arg(extra_drives: &[ExtraDrive]) -> Option<String> {
-    assert!(
-        extra_drives.len() <= MAX_EXTRA_DRIVES,
-        "too many extra drives for guest naming: {} > {}",
-        extra_drives.len(),
-        MAX_EXTRA_DRIVES
-    );
-    let entries: Vec<String> = extra_drives
-        .iter()
-        .enumerate()
-        .filter(|(_, drive)| !mounts_after_boot(drive))
-        .map(|(i, drive)| {
-            let dev_letter = (b'c' + i as u8) as char;
-            let mut entry = format!("vd{}:{}", dev_letter, drive.mount_path().display());
-            if let Some(sub_path) = drive.sub_path() {
-                entry.push(':');
-                entry.push_str(&sub_path.display().to_string());
-            }
-            entry
-        })
-        .collect();
-    (!entries.is_empty()).then(|| format!("agentenv_drives={}", entries.join(",")))
 }
 
 /// Append a space-separated argument to an optional kernel command line.
@@ -1824,7 +1812,8 @@ impl FirecrackerSandbox {
 
         // ── Custom extension hook: start-fresh (may contribute extra boot args) ──
         if let Some(client) = CustomExtensionClient::global() {
-            let mut guard = CustomExtensionHookGuard::new(client, self.id);
+            let mut guard =
+                CustomExtensionHookGuard::new(client, self.id, config.common.sandbox.team_id);
             let extra_boot_args = guard
                 .start_fresh(
                     &netns.to_string_lossy(),
@@ -1941,7 +1930,8 @@ impl FirecrackerSandbox {
         // for them (the extension would see a phantom sandbox start/stop).
         if !config.pack_recording {
             if let Some(client) = CustomExtensionClient::global() {
-                let mut guard = CustomExtensionHookGuard::new(client, self.id);
+                let mut guard =
+                    CustomExtensionHookGuard::new(client, self.id, config.common.sandbox.team_id);
                 guard
                     .start_resume(
                         &netns.to_string_lossy(),
@@ -2370,45 +2360,8 @@ impl FirecrackerSandbox {
     }
 
     fn link_tools_drive(&self, common: &FirecrackerCommonConfig, work_dir: &Path) -> Result<()> {
-        let tools_drive_path = match &self.resources.tools_ublk_device {
-            Some(device) => Ok(device.device_path().to_path_buf()),
-            None => common
-                .sandbox
-                .resolved_tools_drive_path(ConfigManager::global_config()),
-        }
-        .with_context(|| {
-            format!(
-                "resolve tools drive version '{}' for sandbox {}",
-                common.sandbox.tools_drive_version, self.id
-            )
-        })?;
-        let tools_drive_path = fs::canonicalize(&tools_drive_path).with_context(|| {
-            format!(
-                "open tools drive version '{}' at {} for sandbox {}",
-                common.sandbox.tools_drive_version,
-                tools_drive_path.display(),
-                self.id
-            )
-        })?;
-        let firecracker_path = work_dir.join(ROOTFS_DRIVE_PATH);
-
-        std::os::unix::fs::symlink(&tools_drive_path, &firecracker_path).with_context(|| {
-            format!(
-                "link tools drive version '{}' from {} to {} for sandbox {}",
-                common.sandbox.tools_drive_version,
-                tools_drive_path.display(),
-                firecracker_path.display(),
-                self.id
-            )
-        })?;
-        debug!(
-            sandbox_id = %self.id,
-            tools_drive_version = %common.sandbox.tools_drive_version,
-            source = %tools_drive_path.display(),
-            destination = %firecracker_path.display(),
-            "linked tools drive into Firecracker work directory"
-        );
-        Ok(())
+        self.resources
+            .link_tools_drive(&common.sandbox, &work_dir.join(ROOTFS_DRIVE_PATH), self.id)
     }
 
     #[tracing::instrument(skip_all)]
@@ -2521,11 +2474,10 @@ impl FirecrackerSandbox {
             self.fc_instance.set_mmds(&mmds_metadata).await?;
         }
 
-        // ── Balloon: enable free page reporting ──
-        // Paired with DAMON reclaim (kernel boot args): DAMON reclaims cold
-        // pagecache pages inside the guest, and the balloon device reports the
-        // resulting free pages to the host VMM so it can release physical memory.
-        self.fc_instance.set_balloon().await?;
+        // Guest DAMON policy is configured separately in the kernel boot args.
+        self.fc_instance
+            .set_balloon(config.free_page_reporting)
+            .await?;
 
         Ok(())
     }
@@ -3772,6 +3724,7 @@ mod tests {
         };
         let snapshot = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
         let launch_config = SandboxLaunchConfig {
+            team_id: crate::types::TeamId::new(42).unwrap(),
             env_vars: Some(HashMap::from([
                 ("FROM_LAUNCH".to_string(), "true".to_string()),
                 ("SHARED_KEY".to_string(), "launch".to_string()),
@@ -3790,6 +3743,8 @@ mod tests {
         let snapshot_config =
             FirecrackerSandbox::snapshot_config_for_launch(&snapshot, &launch_config)
                 .expect("snapshot launch config should merge env vars");
+        let team_id = snapshot_config.common.sandbox.team_id;
+        assert_eq!(team_id, launch_config.team_id);
         let env_vars = snapshot_config
             .common
             .sandbox

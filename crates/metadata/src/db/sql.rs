@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use agentenv_domain::SnapshotId;
+use agentenv_domain::{SnapshotId, TeamId};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgArguments, PgQueryResult, PgRow};
 use sqlx::sqlite::{SqliteArguments, SqliteQueryResult, SqliteRow};
@@ -22,6 +22,8 @@ pub(crate) enum DbVal {
     Uuid(Uuid),
     OptUuid(Option<Uuid>),
     I64(i64),
+    OptI64(Option<i64>),
+    Bool(bool),
 }
 
 macro_rules! impl_db_val {
@@ -43,7 +45,11 @@ impl_db_val! {
     Option<Uuid> => |v| Self::OptUuid(v),
     &SnapshotId => |v| Self::Uuid(*v.as_uuid()),
     SnapshotId => |v| Self::Uuid(*v.as_uuid()),
+    TeamId => |v| Self::I64(v.get()),
+    &TeamId => |v| Self::I64(v.get()),
     i64 => |v| Self::I64(v),
+    Option<i64> => |v| Self::OptI64(v),
+    bool => |v| Self::Bool(v),
 }
 
 #[derive(Clone, Copy)]
@@ -166,8 +172,35 @@ impl DbRow {
         .meta_err("decode optional uuid column")
     }
 
+    pub(crate) fn get_named<T>(&self, name: &str) -> MetaResult<T>
+    where
+        T: for<'r> Decode<'r, Postgres>
+            + Type<Postgres>
+            + for<'r> Decode<'r, Sqlite>
+            + Type<Sqlite>,
+    {
+        match self {
+            Self::Postgres(row) => row.try_get(name),
+            Self::Sqlite(row) => row.try_get(name),
+        }
+        .meta_err("decode named column")
+    }
+
     pub(crate) fn snapshot_id(&self, idx: usize) -> MetaResult<SnapshotId> {
         self.uuid(idx).map(SnapshotId::from_uuid)
+    }
+
+    pub(crate) fn snapshot_id_named(&self, name: &str) -> MetaResult<SnapshotId> {
+        match self {
+            Self::Postgres(row) => row.try_get::<Uuid, _>(name),
+            Self::Sqlite(row) => row.try_get::<Hyphenated, _>(name).map(Into::into),
+        }
+        .meta_err("decode named uuid column")
+        .map(SnapshotId::from_uuid)
+    }
+
+    pub(crate) fn team_id(&self, idx: usize) -> MetaResult<TeamId> {
+        TeamId::new(self.get::<i64>(idx)?).map_err(|e| MetaError::backend("decode team id", e))
     }
 }
 
@@ -193,6 +226,12 @@ pub(crate) fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
         .is_some_and(sqlx::error::DatabaseError::is_foreign_key_violation)
 }
 
+pub(crate) fn is_check_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(sqlx::error::DatabaseError::is_check_violation)
+}
+
 fn bind_pg<'q>(sql: &'q str, params: &'q [DbVal]) -> sqlx::query::Query<'q, Postgres, PgArguments> {
     params
         .iter()
@@ -202,6 +241,8 @@ fn bind_pg<'q>(sql: &'q str, params: &'q [DbVal]) -> sqlx::query::Query<'q, Post
             DbVal::Uuid(v) => q.bind(*v),
             DbVal::OptUuid(v) => q.bind(*v),
             DbVal::I64(v) => q.bind(*v),
+            DbVal::OptI64(v) => q.bind(*v),
+            DbVal::Bool(v) => q.bind(*v),
         })
 }
 
@@ -217,6 +258,8 @@ fn bind_sqlite<'q>(
             DbVal::Uuid(v) => q.bind(v.hyphenated()),
             DbVal::OptUuid(v) => q.bind(v.map(Uuid::hyphenated)),
             DbVal::I64(v) => q.bind(*v),
+            DbVal::OptI64(v) => q.bind(*v),
+            DbVal::Bool(v) => q.bind(*v),
         })
 }
 
@@ -330,6 +373,24 @@ impl DatabasePool {
                 .meta_err("acquire GC database connection"),
         }
     }
+
+    /// Keep the timer on one session between sweeps. Manual GC only takes the sweep lock.
+    pub(crate) async fn try_gc_scheduler(&self) -> MetaResult<Option<DbConn>> {
+        const SCHEDULER_LOCK_KEY: i64 = 0x6165_6e76_6763_0002;
+
+        let mut conn = self.acquire_for_gc().await?;
+        if !conn.try_advisory_lock(SCHEDULER_LOCK_KEY).await? {
+            return Ok(None);
+        }
+        if let DbConn::Postgres(pg) = &mut conn {
+            // Only this close-on-drop session must outlive the sleep between sweeps.
+            sqlx::query("SET idle_session_timeout = 0")
+                .execute(&mut **pg)
+                .await
+                .meta_err("keep GC scheduler session open")?;
+        }
+        Ok(Some(conn))
+    }
 }
 
 impl DbConn {
@@ -362,14 +423,15 @@ impl DbConn {
         }
     }
 
-    pub(crate) async fn unlock_and_close(self, key: i64) {
-        if let Self::Postgres(mut conn) = self {
-            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+    pub(crate) async fn advisory_unlock(&mut self, key: i64) -> MetaResult<()> {
+        if let Self::Postgres(conn) = self {
+            sqlx::query("SELECT pg_advisory_unlock($1)")
                 .bind(key)
-                .execute(&mut *conn)
-                .await;
-            let _ = conn.close().await;
+                .execute(&mut **conn)
+                .await
+                .meta_err("release GC advisory lock")?;
         }
+        Ok(())
     }
 }
 

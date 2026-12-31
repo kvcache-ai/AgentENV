@@ -46,11 +46,19 @@ impl TryFrom<String> for SandboxId {
     }
 }
 
+impl std::str::FromStr for SandboxId {
+    type Err = uuid::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(value)
+    }
+}
+
 impl TryFrom<&str> for SandboxId {
     type Error = uuid::Error;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::parse_str(value)
+        value.parse()
     }
 }
 

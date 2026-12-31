@@ -408,7 +408,7 @@ func (l *leadershipManager) onStartedLeading(ctx context.Context, svc *Service, 
 		return err
 	}
 	go pullNodeSnapshots(ctx, l.logger, registry.Snapshot(false),
-		NewAdminSnapshotFetcher(l.cfg.NodeAdminAPIKey), ingestor,
+		NewAdminSnapshotFetcher(l.cfg.NodeAdminAPIKey, registry), ingestor,
 		l.cfg.LeaderElection.SnapshotPullConcurrency)
 	if onServe != nil {
 		onServe()
