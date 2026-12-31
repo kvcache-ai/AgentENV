@@ -395,8 +395,9 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 	}
 
 	clusterID := req.GetClusterId()
+	clusterChanged := existed && prev.node.GetClusterId() != clusterID
 	cpuConfigChanged := machineInfo.GetCpuConfigJson() != prevCPU
-	if !existed || cpuConfigChanged || prev.node.GetClusterId() != clusterID {
+	if !existed || cpuConfigChanged || clusterChanged {
 		if existed {
 			r.removeCpuConfigNodeLocked(prev)
 		}
@@ -404,7 +405,10 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 	}
 	r.observed[req.GetNodeId()] = record
 
-	if !existed || (machineInfo != nil && cpuConfigChanged) {
+	if clusterChanged {
+		r.invalidateIntersectionLocked(prev.node.GetClusterId())
+	}
+	if !existed || clusterChanged || (machineInfo != nil && cpuConfigChanged) {
 		r.invalidateIntersectionLocked(clusterID)
 	}
 	if _, computed := r.cpuIntersection[clusterID]; !computed {
