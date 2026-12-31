@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +72,11 @@ type NodeResourceLimit struct {
 	MaxMemoryUsedPercent      *uint32 `json:"max_memory_used_percent"`
 	MaxMemoryAllocatedPercent *uint32 `json:"max_memory_allocated_percent"` // can exceed 100 (overcommit)
 
+	// Disk pressure is opt-in. These three fields must be configured together.
+	DiskMountPoints       []string `json:"disk_mount_points"`
+	MaxDiskUsedPercent    *uint32  `json:"max_disk_used_percent"`
+	ResumeDiskUsedPercent *uint32  `json:"resume_disk_used_percent"`
+
 	// Limits that apply to the sum of the active running set plus paused
 	// sandboxes. Paused sandboxes have released their VM-side CPU / memory
 	// but still occupy persisted state on the node, so operators may want a
@@ -79,6 +85,26 @@ type NodeResourceLimit struct {
 	MaxSandboxCountIncludingPaused         *uint32 `json:"max_sandbox_count_including_paused"`
 	MaxAllocatedCPUIncludingPaused         *uint32 `json:"max_allocated_cpu_including_paused"`
 	MaxAllocatedMemoryBytesIncludingPaused *uint64 `json:"max_allocated_memory_bytes_including_paused"`
+}
+
+func (l *NodeResourceLimit) validateDiskLimits() error {
+	if l == nil || (l.DiskMountPoints == nil && l.MaxDiskUsedPercent == nil && l.ResumeDiskUsedPercent == nil) {
+		return nil
+	}
+	if len(l.DiskMountPoints) == 0 || l.MaxDiskUsedPercent == nil || l.ResumeDiskUsedPercent == nil {
+		return errors.New("scheduler.node_resource_limit requires non-empty disk_mount_points, max_disk_used_percent and resume_disk_used_percent together")
+	}
+	if *l.MaxDiskUsedPercent > 100 || *l.ResumeDiskUsedPercent >= *l.MaxDiskUsedPercent {
+		return errors.New("scheduler.node_resource_limit requires 0 <= resume_disk_used_percent < max_disk_used_percent <= 100")
+	}
+	seen := make(map[string]bool)
+	for _, mount := range l.DiskMountPoints {
+		if !path.IsAbs(mount) || path.Clean(mount) != mount || seen[mount] {
+			return fmt.Errorf("scheduler.node_resource_limit.disk_mount_points requires distinct clean absolute paths, got %q", mount)
+		}
+		seen[mount] = true
+	}
+	return nil
 }
 
 // SchedulerLeaderElectionConfig configures Kubernetes Lease-based leader
@@ -715,6 +741,9 @@ func (c Config) validate(schedulerQueryOnly bool) error {
 				return errors.New("scheduler --query-only requires scheduler.redis_addr")
 			}
 			return nil
+		}
+		if err := c.Scheduler.NodeResourceLimit.validateDiskLimits(); err != nil {
+			return err
 		}
 		if c.Scheduler.ArtifactStoreCapacity <= 0 {
 			return errors.New("scheduler.artifact_store_capacity must be greater than zero")

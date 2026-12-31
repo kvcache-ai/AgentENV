@@ -133,7 +133,9 @@ repository operations, use the sandbox-agnostic fast path and skip these
 resource filters. Sandbox creation and template build allocation still apply
 the configured limits.
 
-Every resource-limit field is optional. An omitted field imposes no limit.
+CPU, memory, and sandbox count limits are independently optional. To enable
+disk pressure checks, configure all three disk fields together. Omit all three
+to leave disk checks disabled.
 
 | Field under `scheduler.node_resource_limit` | Node metric compared with the threshold |
 |---|---|
@@ -146,6 +148,28 @@ Every resource-limit field is optional. An omitted field imposes no limit.
 | `max_sandbox_count_including_paused` | Active plus paused sandbox count. |
 | `max_allocated_cpu_including_paused` | Active plus paused CPU allocations, in CPU units, not percent. |
 | `max_allocated_memory_bytes_including_paused` | Active plus paused memory allocations, in bytes. |
+| `disk_mount_points` | Non-empty list of distinct, normalized absolute mount points. Matches `GET /nodes` → `metrics.disks[].mountPoint` exactly on each runtime. |
+| `max_disk_used_percent` | Exclude the node when any listed mount reaches or exceeds this percentage. |
+| `resume_disk_used_percent` | Clear pressure on a mount when its usage falls to or below this percentage. |
+
+For example, if `/workspace/env` lives on the `/workspace` mount, use
+`/workspace`. Verify the reported mount names on each node before enabling
+the policy. Unmatched paths do not trigger pressure.
+
+```json
+{
+  "disk_mount_points": ["/workspace", "/mnt/cache"],
+  "max_disk_used_percent": 80,
+  "resume_disk_used_percent": 70
+}
+```
+
+Use integer thresholds with `0 <= resume < max <= 100`. Only mounts that
+crossed the high watermark must recover. Missing, invalid, or stale samples
+cannot clear known pressure. Heartbeats are ordered by runtime timestamps,
+and recovery pulls by the scheduler's request start time. Both use
+`scheduler.report_ttl` for freshness. After a restart or leader change,
+the first fresh sample establishes a new baseline using the high watermark.
 
 ### Gateway fields
 

@@ -43,6 +43,37 @@ func TestDefaultSchedulerDiscoveryModeIsStatic(t *testing.T) {
 	}
 }
 
+func TestSchedulerDiskLimits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, tc := range []struct {
+		mounts, high, low string
+		valid             bool
+	}{
+		{`["/workspace","/cache"]`, "80", "70", true},
+		{`["/"]`, "100", "0", true},
+		{`["/"]`, "80", "80", false},
+		{`["/"]`, "80", "81", false},
+		{`["/"]`, "101", "70", false},
+		{`["/"]`, "null", "70", false},
+		{`["/"]`, "80", "null", false},
+		{"null", "80", "70", false},
+		{"[]", "80", "70", false},
+		{`[""]`, "80", "70", false},
+		{`["workspace"]`, "80", "70", false},
+		{`["/workspace/"]`, "80", "70", false},
+		{`["/cache","/cache"]`, "80", "70", false},
+	} {
+		data := fmt.Sprintf(`{"scheduler":{"node_resource_limit":{"disk_mount_points":%s,"max_disk_used_percent":%s,"resume_disk_used_percent":%s}}}`, tc.mounts, tc.high, tc.low)
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadScheduler(path, false)
+		if (err == nil) != tc.valid {
+			t.Errorf("%s: LoadScheduler error = %v, want valid=%v", data, err, tc.valid)
+		}
+	}
+}
+
 func TestLoadSchedulerAffinityLabels(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	const template = `{"scheduler":{"nodes":[{"id":"node-a","endpoint":"http://node-a","labels":{"agentenv.io/pool":"gpu"}}],"affinity_label_keys":[%q]}}`

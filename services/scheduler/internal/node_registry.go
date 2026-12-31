@@ -39,7 +39,8 @@ type NodeRegistry interface {
 	// applied heartbeat whose host CPU configuration has not been received
 	// for its current service instance. A pull's config is the cached
 	// cluster intersection, not the node's host config.
-	Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool, isHeartbeat bool) (node Node, cpuConfigJSON string, requestCPUConfig bool, applied bool, err error)
+	// The optional disk report records pressure transitions for logging after unlock.
+	Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool, isHeartbeat bool, report *diskReport) (node Node, cpuConfigJSON string, requestCPUConfig bool, applied bool, err error)
 	ListObserved(clusterID string, now time.Time) []*schedulerv1.ObservedNode
 	ListP2pPeers(clusterID string, backend string, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
 	FilterP2pPeers(clusterID string, backend string, nodeIDs iter.Seq[string], limit int, excludeNodeID string, now time.Time) []*schedulerv1.P2PPeer
@@ -80,6 +81,7 @@ type observedNodeRecord struct {
 	// instance supplied the node's host CPU configuration. A snapshot pull
 	// carries the cached cluster intersection instead.
 	hostCPUConfigReceived bool
+	disk                  diskPressure
 }
 
 type AtomicNodeRegistry struct {
@@ -287,11 +289,11 @@ func (r *AtomicNodeRegistry) SetWithLabels(active, lingering []Node, nodeLabels 
 func (r *AtomicNodeRegistry) Heartbeat(req *schedulerv1.HeartbeatRequest, now time.Time) (Node, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	node, cpuConfigJSON, _, err := r.heartbeatLocked(req, now, true, true)
+	node, cpuConfigJSON, _, err := r.heartbeatLocked(req, now, true, true, nil)
 	return node, cpuConfigJSON, err
 }
 
-func (r *AtomicNodeRegistry) Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool, isHeartbeat bool) (Node, string, bool, bool, error) {
+func (r *AtomicNodeRegistry) Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time, deliverIntersection bool, isHeartbeat bool, report *diskReport) (Node, string, bool, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if rec, ok := r.observed[req.GetNodeId()]; ok && rec.lastReportAt.After(fetchedAt) {
@@ -300,14 +302,14 @@ func (r *AtomicNodeRegistry) Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt
 		// skip the roster reconcile too.
 		return Node{}, "", false, false, nil
 	}
-	node, cpuConfigJSON, requestCPUConfig, err := r.heartbeatLocked(req, now, deliverIntersection, isHeartbeat)
+	node, cpuConfigJSON, requestCPUConfig, err := r.heartbeatLocked(req, now, deliverIntersection, isHeartbeat, report)
 	if err != nil {
 		return Node{}, "", false, false, err
 	}
 	return node, cpuConfigJSON, requestCPUConfig, true, nil
 }
 
-func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, now time.Time, deliverIntersection bool, isHeartbeat bool) (Node, string, bool, error) {
+func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, now time.Time, deliverIntersection bool, isHeartbeat bool, report *diskReport) (Node, string, bool, error) {
 	nowMs := now.UTC().UnixMilli()
 
 	machineInfo := cloneMachineInfo(req.GetMachineInfo())
@@ -357,8 +359,12 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 		reportTTL:             r.observedTTL,
 		lastReportAt:          now,
 		hostCPUConfigReceived: hostCPUConfigReceived,
+		disk:                  prev.disk,
 	}
 	snapshot := record.node.Snapshot
+	if report != nil {
+		record.disk.update(report, snapshot, now, r.observedTTL)
+	}
 	if snapshot.GetReportedAtUnixMs() == 0 {
 		snapshot.ReportedAtUnixMs = nowMs
 	}
@@ -621,6 +627,7 @@ func (r *AtomicNodeRegistry) SchedulingSnapshot(nodeID string) *SchedulingSnapsh
 	}
 	return &SchedulingSnapshot{
 		AllocatedCpu:               snapshot.GetAllocatedCpu(),
+		DiskPressure:               len(record.disk.mounts) != 0,
 		AllocatedMemoryBytes:       snapshot.GetAllocatedMemoryBytes(),
 		CpuPercent:                 snapshot.GetCpuPercent(),
 		CpuCount:                   snapshot.GetCpuCount(),
