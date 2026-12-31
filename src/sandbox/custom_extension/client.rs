@@ -736,6 +736,7 @@ pub(crate) mod tests {
         mut stream: tokio::net::TcpStream,
         status: u16,
         body: String,
+        location: Option<&str>,
         tx: mpsc::Sender<(String, String)>,
     ) {
         let mut buf = vec![0u8; 64 * 1024];
@@ -773,9 +774,11 @@ pub(crate) mod tests {
             _ => "Unknown",
         };
         let location = if status == 302 {
-            "Location: /login\r\n"
+            location
+                .map(|value| format!("Location: {value}\r\n"))
+                .unwrap_or_default()
         } else {
-            ""
+            String::new()
         };
         let response = format!(
             "HTTP/1.1 {status} {status_text}\r\n\
@@ -802,7 +805,7 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             for _ in 0..request_count {
                 let (stream, _) = listener.accept().await.unwrap();
-                handle_one_request(stream, status, body.clone(), tx.clone()).await;
+                handle_one_request(stream, status, body.clone(), None, tx.clone()).await;
             }
         });
         (format!("http://{addr}"), rx)
@@ -821,13 +824,20 @@ pub(crate) mod tests {
     async fn spawn_sequence_server(
         responses: Vec<(u16, String)>,
     ) -> (String, mpsc::Receiver<(String, String)>) {
+        spawn_sequence_server_with_location(responses, None).await
+    }
+
+    async fn spawn_sequence_server_with_location(
+        responses: Vec<(u16, String)>,
+        redirect_location: Option<&'static str>,
+    ) -> (String, mpsc::Receiver<(String, String)>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = mpsc::channel();
         tokio::spawn(async move {
             for (status, body) in responses {
                 let (stream, _) = listener.accept().await.unwrap();
-                handle_one_request(stream, status, body, tx.clone()).await;
+                handle_one_request(stream, status, body, redirect_location, tx.clone()).await;
             }
         });
         (format!("http://{addr}"), rx)
@@ -1371,8 +1381,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn pre_capture_302_redirect_is_failure_and_not_followed() {
-        let (base, rx) =
-            spawn_sequence_server(vec![(302, String::new()), (200, "{}".to_string())]).await;
+        let (base, rx) = spawn_sequence_server_with_location(
+            vec![(302, String::new()), (200, "{}".to_string())],
+            Some("/login"),
+        )
+        .await;
         let mut guard = CustomExtensionHookGuard::new(
             Arc::new(test_pre_capture_client(&base)),
             SandboxId::new(),
