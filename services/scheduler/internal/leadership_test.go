@@ -154,6 +154,63 @@ func TestLeadershipManagerHealthTransitions(t *testing.T) {
 	}
 }
 
+func TestShutdownHealthBlocksLateLeaderReadinessRestore(t *testing.T) {
+	lifecycle := newTestManager()
+	hs := health.NewServer()
+	lifecycle.RegisterHealth(hs)
+	lifecycle.SetDiscoveryReady(true)
+	svc, registry, _ := newTestService(t, nil)
+	lifecycle.onStartedLeading(context.Background(), svc, registry, nil)
+
+	ShutdownHealth(hs, lifecycle)
+
+	// A discovery callback racing shutdown must not republish the leader as
+	// SERVING once the health server is terminal.
+	lifecycle.SetDiscoveryReady(true)
+	resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{Service: LeaderHealthService})
+	if err != nil {
+		t.Fatalf("leader health check failed: %v", err)
+	}
+	if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("leader health after shutdown and late discovery recovery = %v; want NOT_SERVING", resp.GetStatus())
+	}
+}
+
+func TestLeadershipManagerLeaderReadinessRequiresDiscoveryFreshness(t *testing.T) {
+	lifecycle := newTestManager()
+	hs := health.NewServer()
+	lifecycle.RegisterHealth(hs)
+	check := func() grpc_health_v1.HealthCheckResponse_ServingStatus {
+		resp, err := hs.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{Service: LeaderHealthService})
+		if err != nil {
+			t.Fatalf("leader health check failed: %v", err)
+		}
+		return resp.GetStatus()
+	}
+
+	lifecycle.SetDiscoveryReady(false)
+	svc, registry, _ := newTestService(t, nil)
+	lifecycle.onStartedLeading(context.Background(), svc, registry, nil)
+	if got := check(); got != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("leader health with stale discovery after acquisition = %v; want NOT_SERVING", got)
+	}
+	lifecycle.SetDiscoveryReady(true)
+	if got := check(); got != grpc_health_v1.HealthCheckResponse_SERVING {
+		t.Fatalf("leader health after discovery recovery = %v; want SERVING", got)
+	}
+	lifecycle.SetDiscoveryReady(false)
+	if got := check(); got != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("leader health after discovery became stale = %v; want NOT_SERVING", got)
+	}
+	lifecycle.SetDiscoveryReady(true)
+	lifecycle.state.Store(newLeadershipSnapshot(30 * time.Second))
+	lifecycle.MarkNotServing()
+	lifecycle.SetDiscoveryReady(true)
+	if got := check(); got != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("leader health after leadership loss with fresh discovery = %v; want NOT_SERVING", got)
+	}
+}
+
 // ServiceOption attaches the lifecycle's Leadership to the Service, enabling
 // the recovery-window rules only when election is on.
 func TestLeadershipManagerServiceOptionAttachesLeadership(t *testing.T) {

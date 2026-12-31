@@ -10,7 +10,8 @@ import (
 func TestMetricsHandlerLivezAndMetrics(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	h := newMetricsHandler(ctx)
+	discoveryLive := true
+	h := newMetricsHandler(ctx, func() bool { return discoveryLive })
 
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		rec := httptest.NewRecorder()
@@ -19,6 +20,16 @@ func TestMetricsHandlerLivezAndMetrics(t *testing.T) {
 			t.Fatalf("%s /livez while live = %d; want %d", method, rec.Code, http.StatusOK)
 		}
 	}
+
+	discoveryLive = false
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, "/livez", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s /livez with stale discovery = %d; want %d", method, rec.Code, http.StatusServiceUnavailable)
+		}
+	}
+	discoveryLive = true
 
 	metricsRec := httptest.NewRecorder()
 	h.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))

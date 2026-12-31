@@ -103,6 +103,13 @@ spec:
           ports:
             - name: grpc
               containerPort: 9090
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: 9091
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
           readinessProbe:
             exec:
               command:
