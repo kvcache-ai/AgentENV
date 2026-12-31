@@ -19,8 +19,6 @@ import (
 	"go.uber.org/zap"
 )
 
-const maxCursorSandboxID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
-
 // clusterListCursorTimeFormat matches the node API, which always writes nine
 // fraction digits in UTC.
 const clusterListCursorTimeFormat = "2006-01-02T15:04:05.000000000Z07:00"
@@ -437,25 +435,21 @@ type clusterListCursor struct {
 }
 
 func paginateListedSandboxes(items []listedSandbox, cursor *clusterListCursor, limit *int, descending bool) ([]listedSandbox, string) {
-	// Choose the first page's time boundary after the node requests finish.
-	if cursor == nil {
-		if descending {
-			cursor = &clusterListCursor{time.Now(), maxCursorSandboxID}
-		} else {
-			cursor = &clusterListCursor{time.Unix(0, 0).UTC(), "00000000-0000-0000-0000-000000000000"}
-		}
-	}
-
 	page := make([]listedSandbox, 0, len(items))
-	for _, item := range items {
-		pastCursor := item.startedAt.Before(cursor.startedAt)
-		pastID := item.sandboxID > cursor.sandboxID
-		if !descending {
-			pastCursor = item.startedAt.After(cursor.startedAt)
-			pastID = item.sandboxID < cursor.sandboxID
-		}
-		if pastCursor || (item.startedAt.Equal(cursor.startedAt) && pastID) {
-			page = append(page, item)
+	if cursor == nil {
+		// Node timestamps need not agree with the gateway's clock.
+		page = append(page, items...)
+	} else {
+		for _, item := range items {
+			pastCursor := item.startedAt.Before(cursor.startedAt)
+			pastID := item.sandboxID > cursor.sandboxID
+			if !descending {
+				pastCursor = item.startedAt.After(cursor.startedAt)
+				pastID = item.sandboxID < cursor.sandboxID
+			}
+			if pastCursor || (item.startedAt.Equal(cursor.startedAt) && pastID) {
+				page = append(page, item)
+			}
 		}
 	}
 
@@ -475,7 +469,6 @@ func parseClusterListNextToken(token string, descending bool) (*clusterListCurso
 	if token == "" {
 		return nil, nil
 	}
-
 	decoded, err := base64.URLEncoding.DecodeString(token)
 	if err != nil {
 		return nil, fmt.Errorf("error decoding cursor: %w", err)
