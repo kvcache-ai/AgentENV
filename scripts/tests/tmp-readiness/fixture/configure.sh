@@ -488,12 +488,15 @@ UNIT
                 printf '[Unit]\nAfter=tmp-test-witness.service\n[Service]\n' >>"$drop"
             else
                 # Make the first poll miss the cancelled job, independent of boot speed.
+                # Reserve 10s for cancellation and another 10s for the probe
+                # within the default 60s readiness budget.
+                test "$2" -le 40 || { echo "DELAY must be at most 40s for $1" >&2; exit 2; }
                 mv /usr/bin/systemctl /usr/bin/systemctl.real
                 cat >/usr/bin/systemctl <<'SCRIPT'
 #!/bin/sh
 set -eu
 if [ "${1-}" = show ]; then
-    timeout 15 sh -ec '
+    timeout 50 sh -ec '
         until systemctl.real is-failed --quiet tmp-test-delay.service &&
               test "$(systemctl.real show -p Job tmp.mount)" = Job=; do sleep 0.1; done'
 fi

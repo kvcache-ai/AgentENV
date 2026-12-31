@@ -23,6 +23,8 @@ mock_busybox() {
             elif [[ ${scenario:-} == reload ]]; then
                 [[ ! -e reloaded ]] || exit 2
                 touch reloaded
+            elif [[ ${scenario:-} == lookup-* ]]; then
+                [[ $(wc -l <attempts) -lt 4 ]] || exit 2
             elif [[ ${scenario:-} == verify ]]; then
                 [[ $(cat polls) -lt 5 ]] || exit 2
             elif [[ ${scenario:-} == recover-* || ${scenario:-} == upgrade-* || ${scenario:-} == vanished-* ]]; then
@@ -45,6 +47,31 @@ systemctl() {
         cycle-*|conflict-*) echo "$*" >>calls ;;
         wide) echo "${FUNCNAME[*]}: $*" >>calls ;;
     esac
+    if [[ ${scenario:-} == lookup-* ]]; then
+        case "$3" in
+            Id)
+                echo poll >>attempts
+                if [[ -e refreshed ]]; then
+                    printf 'Id=tmp.mount\nActiveState=active\nJob=\n'
+                else
+                    printf 'Id=tmp.mount\nActiveState=failed\nJob=42\n'
+                fi
+                printf 'Id=systemd-tmpfiles-setup.service\nActiveState=active\nJob=\n'
+                return ;;
+            -p)
+                case "$4" in
+                    JobType)
+                        [[ $scenario != lookup-empty ]] || return 0
+                        echo 'Access denied' >&2
+                        return 1 ;;
+                    Job)
+                        [[ $6 == tmp.mount ]] || return 2
+                        touch refreshed
+                        if [[ $scenario != lookup-gone ]]; then echo 42; fi
+                        return 0 ;;
+                esac ;;
+        esac
+    fi
     if [[ ${scenario:-} == vanished-* ]]; then
         case "$3" in
             Id)
@@ -260,6 +287,9 @@ systemctl() {
                     else
                         echo ConditionTimestampMonotonic=0
                     fi
+                elif [[ $scenario == peer-inactive && -e queried ]]; then
+                    touch refreshed
+                    printf 'ActiveState=inactive\nJob=\n'
                 elif [[ $scenario == peer-unresolved || ! -e queried ]]; then
                     touch queried
                     printf 'ActiveState=inactive\nJob=42\n'
@@ -452,6 +482,23 @@ scenario=verify run_probe
 test "$(cat polls)" = 6 # Five polls and a final snapshot after the walk.
 test "$(cat lookups)" = "$(printf '%s\n' 42 42 42 43 42 42 42)"
 
+# A persistent lookup error must not hide a failed unit until the host timeout.
+for state in denied empty gone; do
+    : >attempts
+    result=0
+    scenario=lookup-"$state" run_probe 2>error || result=$?
+    test -e refreshed
+    rm refreshed
+    if [[ $state == gone ]]; then
+        test "$result" = 0
+    else
+        test "$result" = 1
+        test "$(wc -l <attempts)" -eq 3
+        grep -Fq 'cannot determine JobType for tmp.mount job 42' error
+        if [[ $state == denied ]]; then grep -Fq 'Access denied' error; fi
+    fi
+done
+
 # Job 42 changes type during either the outcome or final state query.
 for state in validated outcome; do
     scenario=upgrade-"$state" run_probe
@@ -503,6 +550,8 @@ for state in inactive unresolved; do
     scenario=peer-"$state" run_probe 2>error || result=$?
     test "$result" = 1
     grep -Fxq 'tmp.mount failed to become active' error
+    if [[ $state == inactive ]]; then test -e refreshed; rm refreshed; fi
+    rm queried
 done
 
 # A late first poll may see only a completed condition check.

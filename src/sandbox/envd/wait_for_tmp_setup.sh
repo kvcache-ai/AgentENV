@@ -455,10 +455,25 @@ untyped_jobs=
 known_jobs=
 observe_job() {
     case " $start_jobs " in *" $1 "*) kind=start; return ;; esac
-    kind=$(systemctl show --value -p JobType -- "$1" 2>/dev/null) || kind=
+    # A job can disappear between queries. On the third consecutive
+    # miss, retain stderr and confirm the unit still owns that job.
+    case " $retry_jobs " in
+        *" $1 "*)
+            kind=$(systemctl show --value -p JobType -- "$1") || kind=
+            if [ -z "$kind" ]; then
+                current=$(systemctl show --value -p Job -- "$unit") || exit 1
+                if [ "$current" = "$1" ]; then
+                    echo "cannot determine JobType for $unit job $1" >&2
+                    exit 1
+                fi
+            fi ;;
+        *) kind=$(systemctl show --value -p JobType -- "$1" 2>/dev/null) || kind= ;;
+    esac
     # Remember the exact ID. A later successful lookup can still identify
     # it as a verification, but must not clear a different vanished job.
     if [ -z "$kind" ]; then
+        missing_jobs="$missing_jobs $1"
+        case " $previous_misses " in *" $1 "*) repeated_misses="$repeated_misses $1" ;; esac
         case " $untyped_jobs " in
             *" $unit:$1 "*) ;;
             *) untyped_jobs="$untyped_jobs $unit:$1" ;;
@@ -494,7 +509,13 @@ missed_job() {
 }
 
 validated_state=
+missing_jobs=
+repeated_misses=
 while :; do
+    previous_misses=$missing_jobs
+    retry_jobs=$repeated_misses
+    missing_jobs=
+    repeated_misses=
     if state=$(LC_ALL=C systemctl show -p Id -p Job -p ActiveState -p LoadState \
         tmp.mount systemd-tmpfiles-setup.service 2>&1); then
         pending=false
