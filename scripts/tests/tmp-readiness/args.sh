@@ -12,6 +12,40 @@ sed -e 's|/proc/1/cmdline|./argv|g' -e 's|/proc/cmdline|./kernel|g' \
     -e 's|"[$]bb" awk|mock_busybox awk|g' "$probe" >"$work/probe.sh"
 cd "$work"
 
+# Exercise real exec limits without starting a system manager. The 800
+# names alone exceed Linux's 128 KiB argument budget with a 512 KiB stack.
+(
+    set -f
+    sed -n '/^show_many() {$/,/^}$/p' probe.sh >many.sh
+    # shellcheck disable=SC1091
+    . ./many.sh
+    # Called by the extracted show_many function.
+    # shellcheck disable=SC2329
+    systemctl() {
+        [[ $1 == show && $2 == -p && $3 == Id && $4 == -- ]] || return 2
+        shift 4
+        /bin/echo "$@" || return 3
+        if [[ $1 == "$failed_first" ]]; then return 42; fi
+    }
+    units=()
+    for i in {1..800}; do
+        printf -v unit 'node%0200d.service' "$i"
+        units+=("$unit")
+    done
+    if [[ $OSTYPE == linux* ]]; then ulimit -S -s 512; fi
+    failed_first=
+    show_many -p Id -- "${units[@]}" >records
+    test "$(grep -c '^$' records)" -eq 6
+    printf '%s\n' "${units[@]}" >expected
+    tr ' ' '\n' <records | sed '/^$/d' >actual
+    cmp expected actual
+    failed_first=${units[128]}
+    result=0
+    show_many -p Id -- "${units[@]}" >partial || result=$?
+    test "$result" = 42
+    cmp records partial
+)
+
 mock_busybox() {
     case "$1" in
         readlink)

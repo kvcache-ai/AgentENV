@@ -110,10 +110,43 @@ EOF_TARGET
     reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$1"
 }
 
+# A unit name is at most 255 bytes. Limit each exec to 32 KiB of names
+# including terminators, even with a small guest stack. Callers collect
+# the whole level before traversing any of its children.
+show_many() {
+    if [ "$#" -le 128 ]; then
+        systemctl show "$@"
+        return
+    fi
+    flags=
+    while [ "$1" != -- ]; do
+        flags="$flags $1"
+        shift
+    done
+    shift
+    batch='' count=0 status=0
+    for name do
+        if [ "$count" -eq 128 ]; then
+            # Only fixed options and space-free systemd names or job IDs.
+            # Globbing is disabled. Keep blank lines between unit records.
+            # shellcheck disable=SC2086
+            systemctl show $flags -- $batch || status=$?
+            echo
+            batch='' count=0
+        fi
+        batch="$batch $name"
+        count=$((count + 1))
+    done
+    # A vanished job must not hide results from the remaining batches.
+    # shellcheck disable=SC2086
+    systemctl show $flags -- $batch || status=$?
+    return "$status"
+}
+
 # systemctl quotes list entries containing escaped unit names and doubles
 # their backslashes. Keep the literal \xNN in names passed back to systemctl.
 show_dependencies() {
-    properties=$(systemctl show "$@") || return "$?"
+    properties=$(show_many "$@") || return "$?"
     case "$properties" in
         *'"'*) printf '%s\n' "$properties" | "$bb" sed 's/"//g; s/\\\\/\\/g' ;;
         *) printf '%s\n' "$properties" ;;
@@ -234,7 +267,7 @@ find_started_peers() {
         if [ "$1" = --records ]; then
             details=$2
         else
-            details=$(systemctl show -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
+            details=$(show_many -p ActiveState -p Job -p InactiveExitTimestampMonotonic \
                 -p ConditionTimestampMonotonic -p ConditionResult -p Id -- "$@") || exit 1
         fi
         set --
@@ -264,7 +297,7 @@ $details
 EOF_EVIDENCE
         [ "$#" -gt 0 ] || break
         # Match by job ID, since some records may have disappeared.
-        details=$(systemctl show -p JobType -p Id -- "$@" 2>/dev/null) || :
+        details=$(show_many -p JobType -p Id -- "$@" 2>/dev/null) || :
         types='' peer_job='' peer_kind=''
         while IFS= read -r field; do
             case "$field" in
