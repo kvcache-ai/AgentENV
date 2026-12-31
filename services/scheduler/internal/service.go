@@ -365,8 +365,10 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 	// heartbeat landing mid-ingest always wins (#341 review, guozy18).
 	// A heartbeat's response reaches the node, so it may deliver the
 	// one-shot CPU intersection; a pull's response is discarded, so it must
-	// not (#341 review, yingdi-shan).
-	node, cpuConfigJSON, applied, err := s.nodes.Ingest(req, capturedAt, now, fetchedAt.IsZero())
+	// not (#341 review, yingdi-shan). Only a real heartbeat may ask the
+	// node for its host CPU configuration.
+	isHeartbeat := fetchedAt.IsZero()
+	node, cpuConfigJSON, requestCPUConfig, applied, err := s.nodes.Ingest(req, capturedAt, now, isHeartbeat, isHeartbeat)
 	if err != nil {
 		return nil, ingestNodeError(s.logger, req.GetNodeId(), err)
 	}
@@ -382,9 +384,15 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 			return nil, status.Error(codes.Unavailable, "binding store unavailable")
 		}
 	}
+	if requestCPUConfig {
+		s.logger.Debug("scheduler requested host CPU config from node",
+			zap.String("node_id", req.GetNodeId()),
+		)
+	}
 	return &schedulerv1.HeartbeatResponse{
-		CpuConfigJson:   cpuConfigJSON,
-		StatusSyncToken: s.nodes.statusSync(req.GetNodeId()).tokenFor(req.GetServiceInstanceId()),
+		CpuConfigJson:    cpuConfigJSON,
+		StatusSyncToken:  s.nodes.statusSync(req.GetNodeId()).tokenFor(req.GetServiceInstanceId()),
+		RequestCpuConfig: requestCPUConfig,
 	}, nil
 }
 

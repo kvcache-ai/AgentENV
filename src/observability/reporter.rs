@@ -42,6 +42,39 @@ struct ReporterConfig {
     interval: Duration,
 }
 
+struct HostCpuConfigState {
+    config: Option<String>,
+    send: bool,
+    warned_missing: bool,
+}
+
+impl HostCpuConfigState {
+    fn new(config: Option<String>) -> Self {
+        Self {
+            config,
+            send: true,
+            warned_missing: false,
+        }
+    }
+
+    fn payload(&self) -> Option<&str> {
+        if self.send {
+            self.config.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn on_response(&mut self, request_cpu_config: bool) -> bool {
+        self.send = request_cpu_config;
+        if request_cpu_config && self.config.is_none() && !self.warned_missing {
+            self.warned_missing = true;
+            return true;
+        }
+        false
+    }
+}
+
 pub struct ObservabilityReporter {
     config: ReporterConfig,
     service: Arc<ObservabilityService>,
@@ -109,7 +142,7 @@ impl ObservabilityReporter {
             let started_at = Instant::now();
             let mut backoff = config.interval;
             let mut wait = Duration::from_millis(100);
-            let mut pending_cpu_config_json = service.take_cpu_config_json();
+            let mut host_cpu_config = HostCpuConfigState::new(service.take_cpu_config_json());
             let mut status_sync_token = String::new();
 
             loop {
@@ -130,13 +163,19 @@ impl ObservabilityReporter {
                     &config,
                     &service,
                     &scheduler_channel,
-                    &mut pending_cpu_config_json,
+                    host_cpu_config.payload().map(str::to_owned),
                     p2p_endpoint.as_ref(),
                     &status_sync_token,
                 )
                 .await
                 {
-                    Ok(next_token) => {
+                    Ok((request_cpu_config, next_token)) => {
+                        if host_cpu_config.on_response(request_cpu_config) {
+                            warn!(
+                                node_id = %service.node_id(),
+                                "scheduler requested host CPU config, but none is available"
+                            );
+                        }
                         ever_heartbeat_succeeded.store(true, Ordering::Relaxed);
                         // A status write finished since the last sample. Send a
                         // fresh snapshot promptly, including after a lost HTTP reply.
@@ -264,15 +303,15 @@ impl ObservabilityReporter {
         config: &ReporterConfig,
         service: &ObservabilityService,
         scheduler_channel: &Channel,
-        cpu_config_json: &mut Option<String>,
+        cpu_config_json: Option<String>,
         p2p_endpoint: Option<&P2pEndpoint>,
         status_sync_token: &str,
-    ) -> Result<String> {
+    ) -> Result<(bool, String)> {
         let mut snapshot = service
             .node_snapshot()
             .await
             .context("failed to collect heartbeat snapshot")?;
-        snapshot.machine_info.cpu_config_json = cpu_config_json.clone();
+        snapshot.machine_info.cpu_config_json = cpu_config_json;
         let node_id = snapshot.node_id.clone();
         let now_ms = chrono::Utc::now().timestamp_millis();
         let req = Self::build_heartbeat_request(snapshot, now_ms, p2p_endpoint, status_sync_token);
@@ -292,11 +331,14 @@ impl ObservabilityReporter {
                 }
             })?
             .into_inner();
+        let scheduler::HeartbeatResponse {
+            cpu_config_json: cluster_cpu_config_json,
+            request_cpu_config,
+            status_sync_token: returned_status_sync_token,
+        } = response;
 
-        *cpu_config_json = None;
-
-        if !response.cpu_config_json.is_empty() {
-            service.store_cluster_cpu_config(response.cpu_config_json);
+        if !cluster_cpu_config_json.is_empty() {
+            service.store_cluster_cpu_config(cluster_cpu_config_json);
             info!("received cluster cpu config intersection from scheduler");
         }
 
@@ -306,7 +348,7 @@ impl ObservabilityReporter {
             "observability heartbeat sent"
         );
 
-        Ok(response.status_sync_token)
+        Ok((request_cpu_config, returned_status_sync_token))
     }
 
     async fn recv_sandbox_event_batch(
@@ -662,6 +704,33 @@ mod tests {
         let cfg = make_report_config(Some(true), Some(0));
         let result = ReporterConfig::resolve(&cfg, &cluster).unwrap();
         assert_eq!(result.interval, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_host_cpu_config_resends_only_when_requested() {
+        let mut state = HostCpuConfigState::new(Some(r#"{"ht":true}"#.to_string()));
+        assert_eq!(state.payload(), Some(r#"{"ht":true}"#));
+        // A failed heartbeat never calls on_response, so the next attempt
+        // keeps sending the initial configuration.
+        assert_eq!(state.payload(), Some(r#"{"ht":true}"#));
+
+        assert!(!state.on_response(false));
+        assert_eq!(state.payload(), None);
+        assert_eq!(state.payload(), None);
+
+        assert!(!state.on_response(true));
+        assert_eq!(state.payload(), Some(r#"{"ht":true}"#));
+        assert!(!state.on_response(false));
+        assert_eq!(state.payload(), None);
+    }
+
+    #[test]
+    fn test_host_cpu_config_reports_missing_config_once() {
+        let mut state = HostCpuConfigState::new(None);
+        assert_eq!(state.payload(), None);
+        assert!(state.on_response(true));
+        assert!(!state.on_response(true));
+        assert_eq!(state.payload(), None);
     }
 
     #[test]
