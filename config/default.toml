@@ -126,6 +126,12 @@ publish_pulled_images = true
 # registry.
 publish_pulled_registries = []
 
+# When resolving a registry image asks the registry for its manifest.
+# "always": on every resolution, so a tag that moved is followed.
+# "if_not_present": only while the image is not in this node's image cache.
+# Use it when image tags never move.
+pull_policy = "always"
+
 [image.cache]
 # Root for converted commits, resolution indexes, configs, and remote blocks.
 # root_dir = "$AENV_HOME/image-cache"

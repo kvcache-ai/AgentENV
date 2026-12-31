@@ -156,6 +156,49 @@ User-visible rootfs images are selected at the template API layer.
 | `try_referrers_overlaybd_prefixes` | array of strings | `[]` | Image reference prefixes for which AgentENV tries OCI Referrers API via `regctl` for an overlaybd-native artifact before converting a standard OCI image locally. Prefixes are matched with simple `starts_with`; include the trailing slash yourself, for example `registry.example.com/` or `registry.example.com/team/`. Requires `regctl` on `PATH`; lookup failures fall back to the source image. |
 | `publish_pulled_images` | boolean | `true` | Publish pulled standard OCI images to the shared repository in the background, as `aenv/<host>/<path>:<tag>`. See [Published copies of pulled images](../concepts/sandboxes/starting.md#published-copies-of-pulled-images). |
 | `publish_pulled_registries` | array of strings | `[]` | Registry hosts whose pulled images `publish_pulled_images` publishes. An empty list allows every registry. `aenv pull --image` publishes regardless of both keys. |
+| `pull_policy` | string | `always` | When resolving a registry image asks the registry for its manifest: `always` or `if_not_present`. See *Pull policy* below. |
+
+### Pull policy
+
+Resolving a registry image starts with its manifest, which tells AgentENV which
+entry of the node's image cache the reference names. `pull_policy` sets when
+that lookup goes to the registry. The names follow Kubernetes'
+`imagePullPolicy`.
+
+- `always` asks the registry on every resolution. A tag that moved is followed
+  at the next sandbox start.
+- `if_not_present` asks the registry only while the image is not in the node's
+  image cache. Once a reference has resolved on a node, later resolutions of
+  the same reference on that node use the cached image and make no registry
+  request, also after a server restart, until cache eviction removes the image.
+  An explicit pull (`aenv pull --image`) still asks the registry and notes
+  the answer, which is how to renew an image on a node. The pull publishes
+  only a standard OCI image that is referenced by tag at a registry host
+  without a port. For another image it ends with an error after it has noted
+  the answer of the registry.
+
+Each resolution at the registry notes what the reference resolved to in a
+small file of the image cache (`references/`), under both policies. A node that
+switches to `if_not_present` therefore starts from its last resolution.
+
+With `if_not_present` a node does not notice that a tag moved, so two nodes can
+run different images for one tag. Use it only when tags never move, for example
+with a registry that enforces immutable tags, or when images are referenced by
+digest.
+
+Requests that carry their own registry credentials (`fromImageRegistry`) ask
+the registry under both policies: the lookup is what proves that the
+credentials give access to the image. With short references, each candidate
+of `search_registries` is checked in order, first in the cache and then at its
+registry, so an earlier registry keeps its priority.
+
+An OverlayBD-native image is read from its registry on demand. For such an
+image `if_not_present` skips the manifest lookup; reads of blocks that are not
+cached yet still go to the registry.
+
+A cached image is used as it was resolved. A later change of
+`convert_standard_oci` or `try_referrers_overlaybd_prefixes` applies to an
+image at its next resolution at the registry.
 
 ### How the three registry settings interact
 

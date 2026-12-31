@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -95,9 +96,34 @@ impl ImageCacheService {
         if let Some((high, low)) = watermark {
             let cutoff = unix_now_secs().saturating_sub(min_age.as_secs());
             let candidates = self.lock_state().plan_capacity_eviction(high, low, cutoff);
-            self.evict_source_configs(&candidates, cutoff).await;
+            // A reference record must not outlive its image: the image can come
+            // back through another reference, and the record would then answer
+            // for a reference that the registry was not asked about again. So
+            // the records go before the images. A candidate that stays after
+            // all costs one registry lookup.
+            let leaving: BTreeSet<PathBuf> = candidates
+                .iter()
+                .map(|(filename, _)| self.config_dir.join(filename))
+                .collect();
+            if !leaving.is_empty() {
+                match self.prune_image_references(&leaving).await {
+                    Ok(_) => self.evict_source_configs(&candidates, cutoff).await,
+                    Err(error) => warn!(
+                        error = %format_args!("{error:#}"),
+                        "failed to remove the image reference records of eviction candidates; skipping source config eviction"
+                    ),
+                }
+            }
         }
         let (collected, freed_bytes) = self.sweep_unreferenced_commits().await;
+        match self.prune_image_references(&BTreeSet::new()).await {
+            Ok(0) => {}
+            Ok(removed) => debug!(removed, "pruned stale image reference records"),
+            Err(error) => warn!(
+                error = %format_args!("{error:#}"),
+                "failed to prune image reference records"
+            ),
+        }
         let retained = self
             .lock_state()
             .commits

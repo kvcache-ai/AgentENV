@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use confique::Config;
 use overlaybd::config::lexically_normalize_path;
+use serde::Deserialize;
 
 const IMAGE_CACHE_COMMIT_DIR: &str = "commits";
 const IMAGE_CACHE_REMOTE_BLOCKS_DIR: &str = "remote-blocks";
@@ -53,6 +54,24 @@ pub struct ImageResolverConfig {
     /// An empty list allows every registry.
     #[config(default = [])]
     pub publish_pulled_registries: Vec<String>,
+    /// When resolving a registry image asks the registry for its manifest.
+    #[config(default = "always")]
+    pub pull_policy: ImagePullPolicy,
+}
+
+/// When resolving a registry image asks the registry which manifest the
+/// reference names. The names follow Kubernetes' `imagePullPolicy`.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImagePullPolicy {
+    /// Ask the registry on every resolution, so a tag that moved is followed.
+    #[default]
+    Always,
+    /// Use the image that the reference resolved to before on this node while
+    /// it is still in the image cache, without asking the registry. Only for
+    /// registries whose tags do not move. Requests that carry their own
+    /// registry credentials always ask the registry.
+    IfNotPresent,
 }
 
 #[derive(Debug, Config, Clone)]

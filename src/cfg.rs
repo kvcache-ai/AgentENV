@@ -8,8 +8,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use confique::{Config, Layer};
 pub use database::{DatabaseConfig, MetadataStoreConfig};
 pub use image::{
-    ImageCacheConfig, ImageConfig, ImageRemoteBlocksCacheConfig, ImageResolverConfig,
-    ResolvedImageCacheConfig, ResolvedImageCacheGcConfig,
+    ImageCacheConfig, ImageConfig, ImagePullPolicy, ImageRemoteBlocksCacheConfig,
+    ImageResolverConfig, ResolvedImageCacheConfig, ResolvedImageCacheGcConfig,
 };
 pub use network::{NetworkConfig, NetworkEgressConfig, NetworkInternalConfig};
 use overlaybd::config::UpperMode;
