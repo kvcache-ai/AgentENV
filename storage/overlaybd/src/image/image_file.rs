@@ -3147,10 +3147,15 @@ mod tests {
             .await
             .expect("initialize remote runtime");
         service.set_remote_mode_direct_for_test();
-        let remote_urls: Vec<_> = image_cfg
+        let cache_keys: Vec<_> = image_cfg
             .lowers
             .iter()
-            .map(|layer| format!("{}/{}", image_cfg.repo_blob_url, layer.digest))
+            .map(|layer| {
+                ImageService::blob_cache_key(&format!(
+                    "{}/{}",
+                    image_cfg.repo_blob_url, layer.digest
+                ))
+            })
             .collect();
         let image = ImageFile::open(image_cfg.clone(), service.clone(), None)
             .await
@@ -3159,9 +3164,9 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let mut complete = true;
-                for remote_url in &remote_urls {
+                for cache_key in &cache_keys {
                     let stats = service
-                        .cached_file_stats(remote_url)
+                        .cached_file_stats(cache_key)
                         .await
                         .expect("read cache stats")
                         .expect("remote layer cache entry");
@@ -3276,7 +3281,8 @@ mod tests {
             .expect("file cache");
         for layer in &image_cfg.lowers {
             let remote_url = format!("{}/{}", repo_blob_url, layer.digest);
-            let cache_id = encode_hex(&Sha256::digest(remote_url.as_bytes()));
+            let cache_key = ImageService::blob_cache_key(&remote_url);
+            let cache_id = encode_hex(&Sha256::digest(cache_key.as_bytes()));
             assert!(
                 cache.bk_download_registered(&cache_id),
                 "every layer must stay registered; submission never skips"
@@ -3354,7 +3360,8 @@ mod tests {
         };
 
         let service = build_service(&tmp).await;
-        let remote_url = format!("{}/{}", image_cfg.repo_blob_url, digest);
+        let cache_key =
+            ImageService::blob_cache_key(&format!("{}/{}", image_cfg.repo_blob_url, digest));
         let image = ImageFile::open(image_cfg.clone(), service.clone(), None)
             .await
             .expect("open image with record trace");
@@ -3362,7 +3369,7 @@ mod tests {
         let first = image.read_at(0, 4096).await.expect("read first block");
         assert_eq!(first.as_ref(), &payload[..4096]);
         let cached_before_wait = service
-            .cached_file_stats(&remote_url)
+            .cached_file_stats(&cache_key)
             .await
             .expect("read cache stats")
             .expect("remote layer cache entry")
@@ -3370,7 +3377,7 @@ mod tests {
 
         sleep(Duration::from_millis(500)).await;
         let cached_after_wait = service
-            .cached_file_stats(&remote_url)
+            .cached_file_stats(&cache_key)
             .await
             .expect("read cache stats")
             .expect("remote layer cache entry")
