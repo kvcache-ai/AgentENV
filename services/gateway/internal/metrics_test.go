@@ -16,6 +16,16 @@ func TestGatewayRouteLabelIncludesV2Sandboxes(t *testing.T) {
 
 func TestGatewayRouteLabelSandboxRoutes(t *testing.T) {
 	cases := map[string]string{
+		"/sandboxes/abc/timeout":                 "/sandboxes/{sandbox_id}/timeout",
+		"/sandboxes/abc/connect/":                "/sandboxes/{sandbox_id}/connect",
+		"/v2/sandboxes/abc/connect":              "/v2/sandboxes/{sandbox_id}/connect",
+		"/images":                                "/images",
+		"/images/":                               "/images",
+		"/images/other":                          "unmatched",
+		"/sandboxes//timeout":                    "unmatched",
+		"/v2/sandboxes//connect":                 "unmatched",
+		"/v2/sandboxes/abc/timeout":              "unmatched",
+		"/sandboxes/abc/connect/other":           "unmatched",
 		"/nodes/node-a/sandboxes":                "/nodes/{node_id}/sandboxes",
 		"/sandboxes/abc/pause":                   "/sandboxes/{sandbox_id}/pause",
 		"/sandboxes/abc/resume":                  "/sandboxes/{sandbox_id}/resume",
