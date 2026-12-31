@@ -144,6 +144,8 @@ aenv pull --image node:22               # ... and as aenv/docker.io/library/node
 # Sandboxes
 aenv start ubuntu                       # start + attach interactive shell
 aenv start ubuntu --detach              # start, print sandbox ID, don't attach
+aenv start --cold ubuntu:24.04 --backend qemu
+aenv start --cold registry.example.com/vms/windows:2022 --backend qemu  # required for Windows
 aenv start ubuntu --image-mount-ro /mnt/python=aenv/docker.io/library/python:3.12 \
   --image-mount /mnt/node=aenv/docker.io/library/node:22   # + ro / rw image drives from the pulled images
 aenv compose up -f compose.yaml         # build + start a Compose project, print sandbox ID
@@ -153,12 +155,16 @@ aenv ls
 
 aenv pause   <sandbox-id>
 aenv resume  <sandbox-id>
+aenv snapshot create <sandbox-id>
+aenv start <snapshot-id>                # warm starts and forks inherit the original backend
 aenv timeout <sandbox-id> 600           # extend TTL to 600 s from now
 aenv delete  <sandbox-id>               # alias: aenv rm
 ```
 
-`aenv start` accepts a template UUID or human-readable name/alias. `aenv list`
-outputs a table on TTY and JSON when piped; override with `--output table|json`.
+`aenv start` accepts a template or snapshot ID or alias. With `--cold`, pass an OCI image.
+For Windows, use a [bootable system disk](docs/src/concepts/sandboxes/starting.md#boot-a-disk-image-on-qemu).
+
+`aenv list` prints a table on a TTY and JSON when piped. Override with `--output table|json`.
 
 ---
 

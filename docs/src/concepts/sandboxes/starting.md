@@ -129,10 +129,7 @@ QEMU reads the start of each disk once per node to find its guest OS:
   as the system volume.
 
 If a Windows disk does not contain AgentENV's windows-envd, AgentENV installs
-it offline before the first boot. It is installed as the `AgentENV-envd`
-service on port 49983, with an inbound firewall rule for that port. The
-result is stored as a new layer and cached on the node, so later starts reuse
-it. AgentENV skips the installation when the disk already has the same
+it offline before the first boot. gentENV skips the installation when the disk already has the same
 windows-envd version, and only replaces the binary when it has an older one.
 If the disk already runs another envd from
 `C:\Program Files\window-envd`, AgentENV uses the disk as is and logs a
