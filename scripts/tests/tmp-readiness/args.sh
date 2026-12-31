@@ -521,7 +521,12 @@ for state in validated outcome; do
     test -e upgraded
     test -e upgrade_complete
     rm verified upgraded upgrade_complete
-    if [[ $state == validated ]]; then test -e waited; rm waited; fi
+    if [[ $state == validated ]]; then
+        test -e waited
+        rm waited
+    else
+        test ! -e waited
+    fi
 done
 
 # A failed unit can recover behind its own pending start, in either field order.

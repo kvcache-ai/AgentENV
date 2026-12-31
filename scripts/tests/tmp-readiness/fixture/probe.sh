@@ -1,5 +1,5 @@
 #!/bin/sh
-set -eu
+set -efu
 kind=$(cat /etc/tmp-readiness-case)
 if test "$kind" = gated; then
     if test "$2" = armed; then test -e /run/tmp-test-verified; fi
@@ -8,6 +8,16 @@ fi
 
 tmp_mounted() {
     awk '$5=="/tmp" && / - tmpfs / {seen=1} END {exit !seen}' /proc/self/mountinfo
+}
+
+# Match complete unit names across all returned properties. A failed
+# query must also abort a negative assertion.
+has_dependency() {
+    dependencies=$(systemctl show -p "$2" --value "$1") || exit 1
+    for dependency in $dependencies; do
+        if test "$dependency" = "$3"; then return 0; fi
+    done
+    return 1
 }
 
 check_discarded() {
@@ -91,7 +101,7 @@ tmpfiles-cycle*|mount-cycle-ancestor)
     peers=tmp-test-required.service
     if test "$kind" = tmpfiles-cycle-long; then peers="$peers tmp-test-second.service"; fi
     timeout 10 sh -ec 'until systemctl is-active --quiet tmp-test-boot.target; do sleep 0.1; done'
-    systemctl show -p Wants --value tmp-test-boot.target | grep -Fwq "$setup"
+    has_dependency tmp-test-boot.target Wants "$setup"
     relation=Requires
     discarded=$setup
     if test "$kind" = tmpfiles-cycle-optional; then
@@ -102,36 +112,35 @@ tmpfiles-cycle*|mount-cycle-ancestor)
             discarded=$peers
         fi
     elif test "$kind" = tmpfiles-cycle-device; then
-        systemctl show -p Requires --value "$setup" | grep -Fwq dev-tmpmissing.device
-        systemctl show -p After --value "$setup" | grep -Fwq dev-tmpmissing.device
+        has_dependency "$setup" Requires dev-tmpmissing.device
+        has_dependency "$setup" After dev-tmpmissing.device
         test "$(systemctl show -p ActiveState --value dev-tmpmissing.device)" = inactive
         test "$(systemctl show -p Job dev-tmpmissing.device)" = Job=
     fi
     cycle_start=$setup
     if test "$kind" = tmpfiles-cycle-child; then
         cycle_start=tmp-test-child.service
-        systemctl show -p Requires --value "$setup" | grep -Fwq "$cycle_start"
+        has_dependency "$setup" Requires "$cycle_start"
         check_discarded "$cycle_start"
     fi
     previous=$cycle_start
     for peer in $peers; do
         if test "$kind" = tmpfiles-cycle-pair; then
-            systemctl show -p Requires --value "$setup" | grep -Fwq "$peer"
-            direct=$(systemctl show -p Wants -p Requires --value tmp-test-boot.target)
-            if echo "$direct" | grep -Fwq "$peer"; then exit 1; fi
+            has_dependency "$setup" Requires "$peer"
+            if has_dependency tmp-test-boot.target Wants,Requires "$peer"; then exit 1; fi
             check_discarded "$peer"
         else
             if test "$peer" != "$discarded"; then systemctl is-active --quiet "$peer"; fi
-            systemctl show -p "$relation" --value tmp-test-boot.target | grep -Fwq "$peer"
+            has_dependency tmp-test-boot.target "$relation" "$peer"
         fi
-        systemctl show -p After --value "$peer" | grep -Fwq "$previous"
+        has_dependency "$peer" After "$previous"
         previous=$peer
     done
-    systemctl show -p After --value "$cycle_start" | grep -Fwq "$previous"
+    has_dependency "$cycle_start" After "$previous"
     check_discarded "$discarded"
     # Only a discarded setup job can justify a missing initial stamp.
     if test "$kind" = mount-cycle-ancestor; then
-        systemctl show -p Wants --value "$setup" | grep -Fwq tmp.mount
+        has_dependency "$setup" Wants tmp.mount
         check_discarded tmp.mount
         test "$phase" = "done"
         echo "discarded parent pruned tmp.mount"
@@ -171,25 +180,25 @@ case "$kind" in
             mount-conflict*)
                 relation=Requires
                 if test "$kind" = mount-conflict-optional; then relation=Wants; fi
-                systemctl show -p "$relation" --value tmp-test-boot.target | grep -Fwq 'tmp-test-conflict.service'
+                has_dependency tmp-test-boot.target "$relation" 'tmp-test-conflict.service'
                 owner=tmp-test-boot.target
                 conflicts_with=tmp.mount
                 if test "$kind" = mount-conflict-ancestor; then
                     owner=tmp-test-parent.target
                     conflicts_with=$owner
-                    systemctl show -p Wants --value tmp-test-boot.target | grep -Fwq "$owner"
+                    has_dependency tmp-test-boot.target Wants "$owner"
                 elif test "$kind" = mount-conflict-dependency; then
                     conflicts_with=tmp-test-delay.service
-                    systemctl show -p Requires --value tmp.mount | grep -Fwq "$conflicts_with"
+                    has_dependency tmp.mount Requires "$conflicts_with"
                 elif test "$kind" = mount-conflict-indirect; then
                     owner=sysinit.target
                 elif test "$kind" = mount-conflict; then
-                    systemctl show -p Requires --value tmp.mount | grep -Fwq 'dev-tmpmissing.device'
+                    has_dependency tmp.mount Requires 'dev-tmpmissing.device'
                     test "$(systemctl show -p ActiveState --value dev-tmpmissing.device)" = inactive
                 fi
-                systemctl show -p Wants --value "$owner" | grep -Fwq 'tmp.mount'
+                has_dependency "$owner" Wants 'tmp.mount'
                 test "$(systemctl show -p LoadState --value tmp.mount)" = loaded
-                systemctl show -p Conflicts --value tmp-test-conflict.service | grep -Fwq "$conflicts_with"
+                has_dependency tmp-test-conflict.service Conflicts "$conflicts_with"
                 # Two Wants allow either winner. The selected job must have
                 # completed and the discarded unit must never have started.
                 if test "$kind" = mount-conflict-optional && tmp_mounted; then
