@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-faa999ca.js";
+            window.path_to_searchindex_js = "searchindex-4a9f76f1.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-cef4960d.js"></script>
@@ -5711,25 +5711,25 @@ for host setup and enablement.</p>
 </table>
 </div>
 <h2 id="snapshotmemory_startup_pack"><a class="header" href="#snapshotmemory_startup_pack"><code>[snapshot.memory_startup_pack]</code></a></h2>
-<p>Optional startup-memory trace recording and best-effort prefetch for both
-<code>oss</code> and <code>posix_fs</code> repositories. It is disabled by default. Publishing never
-waits for recording: a completed trace is encoded as a SHA-256-verified
-manifest and attached to the already committed snapshot. Snapshots without a
-descriptor, with a missing/corrupt manifest, or with a failed prefetch always
-resume through the ordinary on-demand path.</p>
+<p>For both <code>oss</code> and <code>posix_fs</code> repositories, the capture node briefly resumes a
+temporary VM in the background to record startup memory reads. Recording and
+prefetching are enabled by default. Publishing does not wait for recording.
+The recorder attaches a SHA-256-verified manifest to the committed snapshot.
+If the manifest is missing or corrupt, or prefetch fails, resume reads pages
+on demand.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>enabled</code></td><td>boolean</td><td><code>false</code></td><td>Record a first-touch trace after capture and persist a manifest when recording succeeds.</td></tr>
+<tr><td><code>enabled</code></td><td>boolean</td><td><code>true</code></td><td>Record a first-touch trace after capture and persist a manifest when recording succeeds.</td></tr>
 <tr><td><code>record_min_window_ms</code></td><td>integer</td><td><code>200</code></td><td>Minimum recorder observation window after its first read.</td></tr>
 <tr><td><code>record_quiet_ms</code></td><td>integer</td><td><code>300</code></td><td>Stop recording after this quiet interval.</td></tr>
 <tr><td><code>record_max_window_ms</code></td><td>integer</td><td><code>2000</code></td><td>Hard recorder observation-window cap.</td></tr>
 <tr><td><code>record_budget_secs</code></td><td>integer</td><td><code>10</code></td><td>Best-effort recording budget; it never blocks the snapshot publish.</td></tr>
 <tr><td><code>max_pack_bytes</code></td><td>integer</td><td><code>1073741824</code></td><td>Maximum recorded page-data budget and POSIX logical prefetch budget.</td></tr>
-<tr><td><code>consume_enabled</code></td><td>boolean</td><td><code>false</code></td><td>Enable resume-time prefetch; leave disabled for rollout and A/B comparisons.</td></tr>
+<tr><td><code>consume_enabled</code></td><td>boolean</td><td><code>true</code></td><td>Prefetch pages on resume when a manifest is available. Set to <code>false</code> to disable prefetch independently of recording.</td></tr>
 <tr><td><code>consume_timeout_secs</code></td><td>integer</td><td><code>30</code></td><td>Deadline for queueing and dispatching further prefetch reads; an in-kernel read may outlive it.</td></tr>
 </tbody>
 </table>
@@ -5956,7 +5956,7 @@ the default path on every startup.</p>
 <tr><td><code>overlaybd_global_config_path</code></td><td>string</td><td><code>"$AENV_HOME/overlaybd/mem-overlaybd-global.json"</code></td><td>Path to the overlaybd global config used for the memory-snapshot ublk backend. Regenerated at startup (manual edits are overwritten); change only to relocate the generated file.</td></tr>
 <tr><td><code>track_dirty_pages</code></td><td>bool</td><td><code>true</code></td><td>Enable Firecracker KVM dirty-page tracking for memory snapshots. PVM automatically disables it because this combination has not been tested. Memory snapshot packaging always uses the direct OverlayBD path. Set <code>AGENTENV_MEMORY_SNAPSHOT_TRACK_DIRTY_PAGES=false</code> to disable it.</td></tr>
 <tr><td><code>capture_concurrency</code></td><td>integer</td><td><code>4</code></td><td>Chunk reads of guest memory in flight while the capture of a Distributed snapshot copies dirty memory into a new layer. Each read runs on a blocking thread, and at most 16 run at once. Pauses, Local snapshots and a capture that seals the upper of a resumed pause write a sparse upper and do not use it.</td></tr>
-<tr><td><code>clear_dirty_pages</code></td><td>bool</td><td><code>false</code></td><td>Opt-in: commit memory snapshot baselines into the runtime chain and call Firecracker <code>PUT /vm/dirty-memory-ranges/clear</code> before resuming so subsequent snapshots export only new dirty pages. Automatically degrades if the host Firecracker binary does not expose the endpoint. Set <code>AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=true</code> to enable.</td></tr>
+<tr><td><code>clear_dirty_pages</code></td><td>bool</td><td><code>true</code></td><td>With dirty-page tracking enabled, clear Firecracker’s dirty bits after committing a memory baseline so later snapshots can export only pages changed since the last clear. If Firecracker lacks <code>PUT /vm/dirty-memory-ranges/clear</code>, tracking continues without clearing. Set <code>AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES=false</code> to disable clearing.</td></tr>
 <tr><td><code>clear_dirty_pages_max_overlap_ratio</code></td><td>float</td><td><code>0.75</code></td><td>Overlap threshold in <code>(0.0, 1.0]</code> between the current dirty pages and the previous cleared capture; meeting or exceeding it skips one CLEAR before resuming on the next dirty capture. Override with <code>AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO</code>.</td></tr>
 </tbody>
 </table>
@@ -6079,6 +6079,7 @@ Builder resources do not change the resulting template’s CPU or memory.</p>
 <tr><td><code>AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR</code></td><td><code>0.0.0.0:9103</code></td><td>Override ublk daemon Prometheus metrics listen address; empty string disables it</td></tr>
 <tr><td><code>AENV_FORCE_SYSCTL_TUNING</code></td><td>unset</td><td>Set to <code>1</code> to force sysctl tuning in a privileged container with writable host sysctls. Normally skipped automatically inside containers.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_FREE_PAGE_REPORTING</code></td><td><code>true</code></td><td>Set <code>firecracker.free_page_reporting</code> for new cold boots on this worker.</td></tr>
+<tr><td><code>AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES</code></td><td><code>true</code></td><td>Override <code>memory_snapshot.clear_dirty_pages</code>. Set to <code>false</code> to disable incremental clearing while keeping Firecracker dirty-page tracking available.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_WORK_DIR</code></td><td><code>$AENV_HOME/firecracker-work</code></td><td>Override the parent directory for per-sandbox Firecracker work directories.</td></tr>
 <tr><td><code>AENV_FIRECRACKER_SERIAL_DIR</code></td><td><code>$AENV_HOME/logs/serial</code></td><td>Override the directory for persistent Firecracker serial output. Files are grouped under <code>{serial_dir}/{sandbox_id}/</code>.</td></tr>
 <tr><td><code>AENV_QEMU_WORK_DIR</code></td><td><code>$AENV_HOME/qemu-work</code></td><td>Override the parent directory for per-sandbox QEMU work directories.</td></tr>
