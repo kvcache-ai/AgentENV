@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-8721096b.js";
+            window.path_to_searchindex_js = "../searchindex-b78d7040.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-cef4960d.js"></script>
@@ -905,20 +905,21 @@ configuration with device prefetch; this is not a claim that device page cache
 is bypassed. The configured I/O engine is never changed. OSS retains its existing
 physical-range planner and executor. Prefetch is not a correctness dependency.</p>
 <h2 id="snapshotgc"><a class="header" href="#snapshotgc"><code>[snapshot.gc]</code></a></h2>
-<p>Optional background garbage collection for retired snapshots and unreferenced
-shared layers. When enabled, the loop runs only on processes hosting an
-embedded metadata server (single-node <code>server</code>, direct-PostgreSQL <code>server</code>, or
-standalone <code>server metadata serve</code>); nodes connected via an <code>http(s)://</code>
-<code>database.url</code> leave collection to <code>server metadata serve</code>. Multi-node
-PostgreSQL deployments coordinate via a PostgreSQL advisory lock.</p>
+<p>Background garbage collection for retired snapshots and unreferenced shared
+layers, enabled by default. Runs only on processes hosting an embedded metadata
+server (single-node <code>server</code>, direct-PostgreSQL <code>server</code>, or standalone
+<code>server metadata serve</code>); nodes using an <code>http(s)://</code> <code>database.url</code> leave
+collection to <code>server metadata serve</code>. PostgreSQL deployments elect one
+periodic scheduler per database via a session advisory lock and serialize
+individual sweeps with a separate lock.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>enabled</code></td><td>boolean</td><td><code>false</code></td><td>Enable periodic background garbage collection.</td></tr>
-<tr><td><code>interval_secs</code></td><td>integer</td><td><code>300</code></td><td>Seconds between background GC sweeps (must be <code>&gt; 0</code> when enabled).</td></tr>
+<tr><td><code>enabled</code></td><td>boolean</td><td><code>true</code></td><td>Enable periodic background garbage collection (manual <code>server snapshot gc</code> remains available when <code>false</code>).</td></tr>
+<tr><td><code>interval_secs</code></td><td>integer</td><td><code>300</code></td><td>Seconds between background GC sweeps, plus up to 10% jitter capped at 30 s (must be <code>&gt; 0</code> when enabled).</td></tr>
 <tr><td><code>batch_limit</code></td><td>integer</td><td><code>64</code></td><td>Maximum retired snapshots / released heads processed per sweep (must be <code>&gt; 0</code> when enabled).</td></tr>
 </tbody>
 </table>

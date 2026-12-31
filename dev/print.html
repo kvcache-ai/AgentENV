@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-8721096b.js";
+            window.path_to_searchindex_js = "searchindex-b78d7040.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-cef4960d.js"></script>
@@ -948,8 +948,8 @@ so <code>GET /nodes</code> reports the source revision.</p>
 <p>The Compose stack also starts a shared <code>postgres:17.4</code> instance and runs a
 one-shot <code>database-migrate</code> container (<code>server db migrate</code>) before
 starting <code>agentenv-a</code> and <code>agentenv-b</code>, so both nodes share SQL metadata and the
-POSIX <code>agentenv-snapshot-store</code> volume (with background snapshot GC enabled by
-default via <code>AENV_SNAPSHOT_GC_ENABLED=true</code>). See
+POSIX <code>agentenv-snapshot-store</code> volume (both nodes elect one background GC
+scheduler using the mounted config, overridable via <code>AENV_SNAPSHOT_GC_*</code>). See
 <a href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a> for deployment
 modes, migrations, and legacy repository import.</p>
 <p>Runtime nodes mount the host’s upstream DNS configuration read-only for guest
@@ -1509,7 +1509,9 @@ server db check
 <code>persisted-sandboxes/</code> state. Before upgrading existing <code>v0.2.x</code> deployments:</p>
 <ol>
 <li><strong>Drain paused sandboxes</strong> on old nodes (resume, delete, or snapshot them) and
-stop old writers.</li>
+stop old writers. Keep background GC disabled (<code>AENV_SNAPSHOT_GC_ENABLED=false</code>)
+until import and verification finish so layers shared with unimported snapshots
+are not deleted.</li>
 <li><strong>Apply schema migrations</strong> (<code>server db migrate</code>).</li>
 <li><strong>Import legacy repository data offline</strong> before starting upgraded nodes:</li>
 </ol>
@@ -1537,10 +1539,22 @@ so GC protects shared layers across all resource types.</p>
 <li>SQL <code>gc_pins</code> protects retired snapshots and managed layers still used by
 running or paused sandboxes; node-local <code>&lt;snapshot.local_root&gt;/pins.db/</code>
 reconciles orphaned pins after restarts.</li>
-<li>Run manually via <code>server snapshot gc --limit 64</code>, or enable the built-in loop
-with <code>[snapshot.gc] enabled = true</code> (<code>AENV_SNAPSHOT_GC_ENABLED=true</code>) on
-embedded metadata processes (single-node <code>server</code>, direct PostgreSQL nodes, or
-<code>server metadata serve</code>).</li>
+<li>Background GC is enabled by default (<code>[snapshot.gc] enabled = true</code>,
+<code>interval_secs = 300</code>, <code>batch_limit = 64</code>) on processes hosting an embedded
+metadata server:
+<ul>
+<li><strong>SQLite:</strong> local timer on the single server process.</li>
+<li><strong>PostgreSQL:</strong> runtime nodes or standalone <code>server metadata serve</code> replicas
+elect one periodic scheduler per database via a session advisory lock
+(holding one connection with <code>idle_session_timeout = 0</code>; use direct
+connections or session pooling, not transaction pooling). Standbys retry
+periodically and wait a full interval before sweeping after failover.</li>
+<li><strong>HTTP metadata clients:</strong> leave scheduling and deletion to <code>server metadata serve</code>.</li>
+</ul>
+</li>
+<li>Manual <code>server snapshot gc --limit 64</code> works even when background GC is
+disabled and coordinates with scheduled sweeps via a separate sweep advisory
+lock (returning an empty report if a sweep is already running).</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="manual-compile-single-node"><a class="header" href="#manual-compile-single-node">Manual Compile (Single Node)</a></h1>
@@ -4103,11 +4117,12 @@ template builds return <code>404</code>; delete template builds through the temp
 server snapshot import --all --dry-run
 server snapshot import --all --skip-local
 </code></pre>
-<p>Deleting a snapshot retires it in SQL and releases its alias; <code>gc</code> reclaims
-unpinned retired artifacts and unreferenced <code>managed-layers/</code>. For standalone
-OCI disk export, use <code>aenv-snapshot-image</code> (<a href="#use-a-snapshot-rootfs-as-an-oci-image">Use a Snapshot Rootfs as an OCI Image</a>);
-for full upgrade and GC details, see
-<a href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a>.</p>
+<p>Deleting a snapshot retires it in SQL and releases its alias. Background GC is
+enabled by default and automatically reclaims unpinned retired artifacts and
+unreferenced <code>managed-layers/</code>; run <code>server snapshot gc --limit 64</code> to trigger a
+sweep immediately. For standalone OCI disk export, use <code>aenv-snapshot-image</code>
+(<a href="#use-a-snapshot-rootfs-as-an-oci-image">Use a Snapshot Rootfs as an OCI Image</a>); for full upgrade and GC
+details, see <a href="#snapshot-metadata--multi-node-storage">Snapshot Metadata &amp; Multi-Node Storage</a>.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="use-a-snapshot-rootfs-as-an-oci-image"><a class="header" href="#use-a-snapshot-rootfs-as-an-oci-image">Use a Snapshot Rootfs as an OCI Image</a></h1>
 <p>Capturing a snapshot and starting it with <code>aenv start &lt;snapshot&gt;</code> restores the complete snapshot state. If
@@ -5728,20 +5743,21 @@ configuration with device prefetch; this is not a claim that device page cache
 is bypassed. The configured I/O engine is never changed. OSS retains its existing
 physical-range planner and executor. Prefetch is not a correctness dependency.</p>
 <h2 id="snapshotgc"><a class="header" href="#snapshotgc"><code>[snapshot.gc]</code></a></h2>
-<p>Optional background garbage collection for retired snapshots and unreferenced
-shared layers. When enabled, the loop runs only on processes hosting an
-embedded metadata server (single-node <code>server</code>, direct-PostgreSQL <code>server</code>, or
-standalone <code>server metadata serve</code>); nodes connected via an <code>http(s)://</code>
-<code>database.url</code> leave collection to <code>server metadata serve</code>. Multi-node
-PostgreSQL deployments coordinate via a PostgreSQL advisory lock.</p>
+<p>Background garbage collection for retired snapshots and unreferenced shared
+layers, enabled by default. Runs only on processes hosting an embedded metadata
+server (single-node <code>server</code>, direct-PostgreSQL <code>server</code>, or standalone
+<code>server metadata serve</code>); nodes using an <code>http(s)://</code> <code>database.url</code> leave
+collection to <code>server metadata serve</code>. PostgreSQL deployments elect one
+periodic scheduler per database via a session advisory lock and serialize
+individual sweeps with a separate lock.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>enabled</code></td><td>boolean</td><td><code>false</code></td><td>Enable periodic background garbage collection.</td></tr>
-<tr><td><code>interval_secs</code></td><td>integer</td><td><code>300</code></td><td>Seconds between background GC sweeps (must be <code>&gt; 0</code> when enabled).</td></tr>
+<tr><td><code>enabled</code></td><td>boolean</td><td><code>true</code></td><td>Enable periodic background garbage collection (manual <code>server snapshot gc</code> remains available when <code>false</code>).</td></tr>
+<tr><td><code>interval_secs</code></td><td>integer</td><td><code>300</code></td><td>Seconds between background GC sweeps, plus up to 10% jitter capped at 30 s (must be <code>&gt; 0</code> when enabled).</td></tr>
 <tr><td><code>batch_limit</code></td><td>integer</td><td><code>64</code></td><td>Maximum retired snapshots / released heads processed per sweep (must be <code>&gt; 0</code> when enabled).</td></tr>
 </tbody>
 </table>
@@ -6047,7 +6063,7 @@ Builder resources do not change the resulting template’s CPU or memory.</p>
 <tr><td><code>AENV_VIRTUALIZATION_MODE</code></td><td><code>kvm</code></td><td>Select the node virtualization mode. Leave unset for normal installations; set to <code>pvm</code> only when following the <a href="#pvm-deployment">PVM Deployment</a> guide.</td></tr>
 <tr><td><code>AENV_SNAPSHOT_LOCAL_ROOT</code></td><td><code>$AENV_HOME/snapshots</code></td><td>Override the snapshot manager’s node-local artifact/cache root</td></tr>
 <tr><td><code>AENV_SNAPSHOT_MAX_LOCAL_ARTIFACT_BYTES</code></td><td>unset</td><td>Node-wide retained snapshot artifact admission limit, excluding cache</td></tr>
-<tr><td><code>AENV_SNAPSHOT_GC_ENABLED</code></td><td><code>false</code></td><td>Enable periodic background snapshot/layer garbage collection on processes hosting an embedded metadata server</td></tr>
+<tr><td><code>AENV_SNAPSHOT_GC_ENABLED</code></td><td><code>true</code></td><td>Enable periodic background snapshot/layer garbage collection on processes hosting an embedded metadata server (PostgreSQL elects one scheduler per database)</td></tr>
 <tr><td><code>AENV_SNAPSHOT_GC_INTERVAL_SECS</code></td><td><code>300</code></td><td>Seconds between background snapshot GC sweeps</td></tr>
 <tr><td><code>AENV_SNAPSHOT_GC_BATCH_LIMIT</code></td><td><code>64</code></td><td>Maximum retired snapshots / released heads processed per background GC sweep</td></tr>
 <tr><td><code>AENV_SNAPSHOT_STORE</code></td><td><code>$AENV_HOME/snapshot-store</code></td><td>Override the posix_fs snapshot repository root directory</td></tr>

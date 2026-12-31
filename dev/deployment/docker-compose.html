@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-8721096b.js";
+            window.path_to_searchindex_js = "../searchindex-b78d7040.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-cef4960d.js"></script>
@@ -212,8 +212,8 @@ so <code>GET /nodes</code> reports the source revision.</p>
 <p>The Compose stack also starts a shared <code>postgres:17.4</code> instance and runs a
 one-shot <code>database-migrate</code> container (<code>server db migrate</code>) before
 starting <code>agentenv-a</code> and <code>agentenv-b</code>, so both nodes share SQL metadata and the
-POSIX <code>agentenv-snapshot-store</code> volume (with background snapshot GC enabled by
-default via <code>AENV_SNAPSHOT_GC_ENABLED=true</code>). See
+POSIX <code>agentenv-snapshot-store</code> volume (both nodes elect one background GC
+scheduler using the mounted config, overridable via <code>AENV_SNAPSHOT_GC_*</code>). See
 <a href="./snapshot-metadata.html">Snapshot Metadata &amp; Multi-Node Storage</a> for deployment
 modes, migrations, and legacy repository import.</p>
 <p>Runtime nodes mount the host’s upstream DNS configuration read-only for guest

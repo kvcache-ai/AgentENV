@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-8721096b.js";
+            window.path_to_searchindex_js = "../searchindex-b78d7040.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-cef4960d.js"></script>
@@ -237,7 +237,9 @@ server db check
 <code>persisted-sandboxes/</code> state. Before upgrading existing <code>v0.2.x</code> deployments:</p>
 <ol>
 <li><strong>Drain paused sandboxes</strong> on old nodes (resume, delete, or snapshot them) and
-stop old writers.</li>
+stop old writers. Keep background GC disabled (<code>AENV_SNAPSHOT_GC_ENABLED=false</code>)
+until import and verification finish so layers shared with unimported snapshots
+are not deleted.</li>
 <li><strong>Apply schema migrations</strong> (<code>server db migrate</code>).</li>
 <li><strong>Import legacy repository data offline</strong> before starting upgraded nodes:</li>
 </ol>
@@ -265,10 +267,22 @@ so GC protects shared layers across all resource types.</p>
 <li>SQL <code>gc_pins</code> protects retired snapshots and managed layers still used by
 running or paused sandboxes; node-local <code>&lt;snapshot.local_root&gt;/pins.db/</code>
 reconciles orphaned pins after restarts.</li>
-<li>Run manually via <code>server snapshot gc --limit 64</code>, or enable the built-in loop
-with <code>[snapshot.gc] enabled = true</code> (<code>AENV_SNAPSHOT_GC_ENABLED=true</code>) on
-embedded metadata processes (single-node <code>server</code>, direct PostgreSQL nodes, or
-<code>server metadata serve</code>).</li>
+<li>Background GC is enabled by default (<code>[snapshot.gc] enabled = true</code>,
+<code>interval_secs = 300</code>, <code>batch_limit = 64</code>) on processes hosting an embedded
+metadata server:
+<ul>
+<li><strong>SQLite:</strong> local timer on the single server process.</li>
+<li><strong>PostgreSQL:</strong> runtime nodes or standalone <code>server metadata serve</code> replicas
+elect one periodic scheduler per database via a session advisory lock
+(holding one connection with <code>idle_session_timeout = 0</code>; use direct
+connections or session pooling, not transaction pooling). Standbys retry
+periodically and wait a full interval before sweeping after failover.</li>
+<li><strong>HTTP metadata clients:</strong> leave scheduling and deletion to <code>server metadata serve</code>.</li>
+</ul>
+</li>
+<li>Manual <code>server snapshot gc --limit 64</code> works even when background GC is
+disabled and coordinates with scheduled sweeps via a separate sweep advisory
+lock (returning an empty report if a sweep is already running).</li>
 </ul>
 
                     </main>
