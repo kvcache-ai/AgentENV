@@ -114,6 +114,60 @@ func validateAPIKey(value, source string) (string, error) {
 	return value, nil
 }
 
+func gatewayRequiresAPIKey(mode string) bool {
+	return mode != config.GatewayModeDataPlane
+}
+
+func effectivePrimarySchedulerAddr(cfg config.GatewayConfig) string {
+	if cfg.Mode == config.GatewayModeDataPlane && strings.TrimSpace(cfg.QueryOnlySchedulerAddr) != "" {
+		return ""
+	}
+	return strings.TrimSpace(cfg.SchedulerAddr)
+}
+
+func connectSchedulers(cfg config.GatewayConfig) (
+	schedulerClient schedulerv1.SchedulerClient,
+	queryOnlySchedulerClient schedulerv1.SchedulerClient,
+	closeConns func(),
+	err error,
+) {
+	var conns []*grpc.ClientConn
+	closeAll := func() {
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	}
+
+	schedulerAddr := effectivePrimarySchedulerAddr(cfg)
+	queryOnlyAddr := strings.TrimSpace(cfg.QueryOnlySchedulerAddr)
+
+	// A data-plane-only gateway never calls Schedule, RecordAssignment, or
+	// node-admin RPCs; when a query-only scheduler address is provided,
+	// effectivePrimarySchedulerAddr returns "" so we skip dialing the primary
+	// read/write scheduler altogether.
+	if schedulerAddr != "" {
+		conn, dialErr := newSchedulerConn(schedulerAddr)
+		if dialErr != nil {
+			return nil, nil, func() {}, fmt.Errorf("connect scheduler (%s): %w", schedulerAddr, dialErr)
+		}
+		conns = append(conns, conn)
+		schedulerClient = schedulerv1.NewSchedulerClient(conn)
+		queryOnlySchedulerClient = schedulerClient
+	}
+
+	if queryOnlyAddr != "" {
+		queryOnlyConn, dialErr := newSchedulerConn(queryOnlyAddr)
+		if dialErr != nil {
+			closeAll()
+			return nil, nil, func() {}, fmt.Errorf("connect query-only scheduler (%s): %w", queryOnlyAddr, dialErr)
+		}
+		conns = append(conns, queryOnlyConn)
+		queryOnlySchedulerClient = schedulerv1.NewSchedulerClient(queryOnlyConn)
+	}
+
+	return schedulerClient, queryOnlySchedulerClient, closeAll, nil
+}
+
 func main() {
 	configPath := flag.String("config", "", "path to JSON config file")
 	flag.Parse()
@@ -122,9 +176,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("load config failed: %v", err)
 	}
-	apiKey, err := loadAPIKey()
-	if err != nil {
-		log.Fatalf("load API key failed: %v", err)
+	var apiKey string
+	if gatewayRequiresAPIKey(cfg.Gateway.Mode) {
+		apiKey, err = loadAPIKey()
+		if err != nil {
+			log.Fatalf("load API key failed: %v", err)
+		}
 	}
 	logger, err := logging.New(cfg.LogLevel, cfg.LogFormat)
 	if err != nil {
@@ -132,25 +189,14 @@ func main() {
 	}
 	defer logger.Sync()
 
-	conn, err := newSchedulerConn(cfg.Gateway.SchedulerAddr)
+	schedulerClient, queryOnlySchedulerClient, closeSchedulers, err := connectSchedulers(cfg.Gateway)
 	if err != nil {
-		logger.Fatal("connect scheduler failed", zap.Error(err), zap.String("addr", cfg.Gateway.SchedulerAddr))
+		logger.Fatal("connect scheduler failed", zap.Error(err))
 	}
-	defer conn.Close()
-
-	schedulerClient := schedulerv1.NewSchedulerClient(conn)
-	queryOnlySchedulerClient := schedulerClient
-	var queryOnlyConn *grpc.ClientConn
-	if cfg.Gateway.QueryOnlySchedulerAddr != "" {
-		queryOnlyConn, err = newSchedulerConn(cfg.Gateway.QueryOnlySchedulerAddr)
-		if err != nil {
-			logger.Fatal("connect query-only scheduler failed", zap.Error(err), zap.String("addr", cfg.Gateway.QueryOnlySchedulerAddr))
-		}
-		defer queryOnlyConn.Close()
-		queryOnlySchedulerClient = schedulerv1.NewSchedulerClient(queryOnlyConn)
-	}
+	defer closeSchedulers()
 
 	s, err := gateway.NewServer(logger, schedulerClient, gateway.ServerOptions{
+		Mode:                        cfg.Gateway.Mode,
 		RequestTimeout:              cfg.Gateway.RequestTimeout,
 		ClusterListNodeTimeout:      cfg.Gateway.ClusterListNodeTimeout,
 		MaxResponseSize:             cfg.Gateway.ForwardResponseSize,
@@ -182,12 +228,13 @@ func main() {
 	}
 	defer listener.Close()
 	logger.Info("gateway listening",
+		zap.String("mode", cfg.Gateway.Mode),
 		zap.String("addr", listenAddr),
 		zap.String("scheme", scheme),
 		zap.String("tls_mode", cfg.Gateway.TLS.Mode),
 		zap.String("metrics_addr", cfg.Gateway.MetricsListenAddr),
-		zap.String("scheduler", cfg.Gateway.SchedulerAddr),
-		zap.String("query_only_scheduler", cfg.Gateway.QueryOnlySchedulerAddr),
+		zap.String("scheduler", effectivePrimarySchedulerAddr(cfg.Gateway)),
+		zap.String("query_only_scheduler", strings.TrimSpace(cfg.Gateway.QueryOnlySchedulerAddr)),
 		zap.Strings("sandbox_proxy_domains", s.SandboxProxyDomains()),
 	)
 	httpServer := newHTTPServer(cfg.Gateway, listenAddr, s.Handler())

@@ -97,11 +97,12 @@ These variables apply to both the gateway and scheduler processes.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AENV_API_KEY` | unset | Shared single-tenant API key. The gateway uses the environment value when set, otherwise it reads `/run/secrets/api-key`. |
+| `AENV_API_KEY` | unset | Shared single-tenant API key for `all` and `control_plane` modes. The gateway uses the environment value when set, otherwise it reads `/run/secrets/api-key`. Not loaded or required when `GATEWAY_MODE=data_plane`. |
+| `GATEWAY_MODE` | `all` | Override `gateway.mode`: `all` (serve both planes), `control_plane` (control-plane APIs only), or `data_plane` (sandbox data-plane proxy only, without `AENV_API_KEY`) |
 | `GATEWAY_HTTP_LISTEN_ADDR` | `:8080` | HTTP listen address |
 | `GATEWAY_METRICS_LISTEN_ADDR` | `:9102` | Prometheus metrics listen address |
-| `GATEWAY_SCHEDULER_ADDR` | `127.0.0.1:9090` | Scheduler gRPC address for routing and node lookup |
-| `GATEWAY_QUERY_ONLY_SCHEDULER_ADDR` | unset | Optional secondary scheduler gRPC address used only for sandbox data-plane `LookupNode` queries. When set, creation and control-plane calls still go to `GATEWAY_SCHEDULER_ADDR`. |
+| `GATEWAY_SCHEDULER_ADDR` | `127.0.0.1:9090` | Primary scheduler gRPC address for scheduling, assignment recording, and node lookup. Not dialed when `GATEWAY_MODE=data_plane` and `GATEWAY_QUERY_ONLY_SCHEDULER_ADDR` is set. |
+| `GATEWAY_QUERY_ONLY_SCHEDULER_ADDR` | unset | Optional secondary scheduler gRPC address used only for sandbox `LookupNode` queries. When set in `all` or `control_plane` mode, creation and control-plane calls still go to `GATEWAY_SCHEDULER_ADDR`; in `data_plane` mode it can serve as the sole scheduler connection. |
 | `GATEWAY_REQUEST_TIMEOUT` | `30s` | Override `gateway.request_timeout` with a positive duration such as `1m30s`. `0s` does not disable routing deadlines. |
 | `GATEWAY_READ_HEADER_TIMEOUT` | `10s` | Override `gateway.read_header_timeout`: time allowed for the TLS handshake and, separately, for HTTP/1.x request headers |
 | `GATEWAY_IDLE_TIMEOUT` | `120s` | Override `gateway.idle_timeout`: time an idle keep-alive connection stays open |

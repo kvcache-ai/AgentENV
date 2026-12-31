@@ -237,3 +237,78 @@ func TestCatalogRoutesCoverOpenAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestControlPlaneMuxCoversOpenAPI(t *testing.T) {
+	raw, err := os.ReadFile("../../../src/api/openapi.yml")
+	if err != nil {
+		t.Fatalf("read OpenAPI spec: %v", err)
+	}
+	var spec struct {
+		Paths map[string]map[string]any `yaml:"paths"`
+	}
+	if err := yaml.Unmarshal(raw, &spec); err != nil {
+		t.Fatalf("parse OpenAPI spec: %v", err)
+	}
+
+	server := newTestServer(t, stubSchedulerClient{}, 1, 1024)
+	placeholder := regexp.MustCompile(`\{[^}]+\}`)
+
+	for path, operations := range spec.Paths {
+		concrete := placeholder.ReplaceAllString(path, "id-1")
+		blankSegment := placeholder.ReplaceAllString(path, "%20")
+		for method := range operations {
+			method = strings.ToUpper(method)
+			switch method {
+			case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			default:
+				continue
+			}
+			if concrete == "/health" {
+				continue
+			}
+
+			req := httptest.NewRequest(method, concrete, nil)
+			if _, ok := server.matchExplicitControlPlaneRoute(req); !ok {
+				t.Errorf("%s %s (concrete %s) did not match controlPlaneMux", method, path, concrete)
+			}
+
+			// Trailing slashes and uncleaned // segments must never match or trigger ServeMux 307 redirects.
+			if _, ok := server.matchExplicitControlPlaneRoute(httptest.NewRequest(method, concrete+"/", nil)); ok {
+				t.Errorf("%s %s/ unexpectedly matched controlPlaneMux", method, concrete)
+			}
+			if _, ok := server.matchExplicitControlPlaneRoute(httptest.NewRequest(method, "/"+concrete, nil)); ok {
+				t.Errorf("%s /%s unexpectedly matched controlPlaneMux", method, concrete)
+			}
+			if blankSegment != concrete {
+				if _, ok := server.matchExplicitControlPlaneRoute(httptest.NewRequest(method, blankSegment, nil)); ok {
+					t.Errorf("%s %s with blank wildcard unexpectedly matched controlPlaneMux", method, blankSegment)
+				}
+			}
+			if method == http.MethodGet && operations["head"] == nil {
+				if _, ok := server.matchExplicitControlPlaneRoute(httptest.NewRequest(http.MethodHead, concrete, nil)); ok {
+					t.Errorf("HEAD %s unexpectedly matched GET-only control-plane route", concrete)
+				}
+			}
+		}
+	}
+
+	// Encoded slashes (%2F) are valid in snapshot references, not in sandbox/node/volume IDs.
+	for _, tc := range []struct {
+		method string
+		target string
+		want   bool
+	}{
+		{http.MethodGet, "/snapshots/ns%2Fsnap-1", true},
+		{http.MethodDelete, "/snapshots/ns%2Fsnap-1", true},
+		{http.MethodDelete, "/templates/ns%2Ftmpl-1", true},
+		{http.MethodPost, "/snapshots/ns%2Fsnap-1/promote", true},
+		{http.MethodGet, "/sandboxes/ns%2Fsbx-1", false},
+		{http.MethodGet, "/nodes/ns%2Fnode-1", false},
+		{http.MethodGet, "/volumes/ns%2Fvol-1", false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		if _, got := server.matchExplicitControlPlaneRoute(req); got != tc.want {
+			t.Errorf("matchExplicitControlPlaneRoute(%s %s) = %v, want %v", tc.method, tc.target, got, tc.want)
+		}
+	}
+}

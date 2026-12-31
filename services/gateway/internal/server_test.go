@@ -19,6 +19,7 @@ import (
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
+	"agentenv/services/shared/config"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -3044,5 +3045,549 @@ func TestV2TemplateBuildBindsFromPathWithoutResponseHeader(t *testing.T) {
 	}
 	if got := (<-recorded).GetSandboxId(); got != "build-123" {
 		t.Fatalf("recorded build %q, want build-123", got)
+	}
+}
+
+func TestNewServerModeValidation(t *testing.T) {
+	defaultSrv, err := NewServer(zap.NewNop(), stubSchedulerClient{}, ServerOptions{
+		APIKey:         testAPIKey,
+		RequestTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewServer() default mode error = %v", err)
+	}
+	if defaultSrv.Mode() != config.GatewayModeAll {
+		t.Fatalf("default Mode() = %q, want %q", defaultSrv.Mode(), config.GatewayModeAll)
+	}
+
+	if _, err := NewServer(zap.NewNop(), stubSchedulerClient{}, ServerOptions{
+		Mode:           "invalid",
+		APIKey:         testAPIKey,
+		RequestTimeout: time.Second,
+	}); err == nil {
+		t.Fatal("expected unsupported gateway mode to fail")
+	}
+
+	for _, mode := range []string{config.GatewayModeAll, config.GatewayModeControlPlane} {
+		if _, err := NewServer(zap.NewNop(), stubSchedulerClient{}, ServerOptions{
+			Mode:           mode,
+			RequestTimeout: time.Second,
+		}); err == nil {
+			t.Fatalf("expected mode %q without API key to fail", mode)
+		}
+		if _, err := NewServer(zap.NewNop(), nil, ServerOptions{
+			Mode:                     mode,
+			APIKey:                   testAPIKey,
+			RequestTimeout:           time.Second,
+			QueryOnlySchedulerClient: stubSchedulerClient{},
+		}); err == nil {
+			t.Fatalf("expected mode %q without primary schedulerClient to fail", mode)
+		}
+	}
+
+	if _, err := NewServer(zap.NewNop(), nil, ServerOptions{
+		Mode:           config.GatewayModeDataPlane,
+		RequestTimeout: time.Second,
+	}); err == nil {
+		t.Fatal("expected data_plane mode without any scheduler client to fail")
+	}
+
+	dpSrv, err := NewServer(zap.NewNop(), nil, ServerOptions{
+		Mode:                     config.GatewayModeDataPlane,
+		RequestTimeout:           time.Second,
+		QueryOnlySchedulerClient: stubSchedulerClient{},
+	})
+	if err != nil {
+		t.Fatalf("NewServer() data_plane with query-only scheduler failed: %v", err)
+	}
+	if dpSrv.Mode() != config.GatewayModeDataPlane {
+		t.Fatalf("Mode() = %q, want %q", dpSrv.Mode(), config.GatewayModeDataPlane)
+	}
+}
+
+func TestGatewayControlPlaneOnlyMode(t *testing.T) {
+	type observedUpstream struct {
+		method     string
+		path       string
+		sandboxHdr string
+		portHdr    string
+	}
+	upstreamSeen := make(chan observedUpstream, 8)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamSeen <- observedUpstream{
+			method:     r.Method,
+			path:       r.URL.Path,
+			sandboxHdr: r.Header.Get(headerSandboxID),
+			portHdr:    r.Header.Get(headerTargetPort),
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"sandboxID":"sbx-created"}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}
+	}))
+	defer upstream.Close()
+
+	var scheduleCalls, lookupCalls, recordCalls, agnosticCalls int
+	server := newTestServer(t, stubSchedulerClient{
+		listObservedFunc: func(context.Context, *schedulerv1.ListObservedNodesRequest, ...grpc.CallOption) (*schedulerv1.ListObservedNodesResponse, error) {
+			return &schedulerv1.ListObservedNodesResponse{}, nil
+		},
+		scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+			scheduleCalls++
+			if req.GetSandboxAgnostic() {
+				agnosticCalls++
+			}
+			return &schedulerv1.ScheduleResponse{
+				Node: &schedulerv1.Node{NodeId: "node-1", Endpoint: upstream.URL},
+			}, nil
+		},
+		lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			lookupCalls++
+			return &schedulerv1.LookupNodeResponse{
+				Node: &schedulerv1.Node{NodeId: "node-owner-" + req.GetSandboxId(), Endpoint: upstream.URL},
+			}, nil
+		},
+		recordAssignmentFunc: func(context.Context, *schedulerv1.RecordAssignmentRequest, ...grpc.CallOption) (*schedulerv1.RecordAssignmentResponse, error) {
+			recordCalls++
+			return &schedulerv1.RecordAssignmentResponse{}, nil
+		},
+	}, time.Second, 4<<20, func(options *ServerOptions) {
+		options.Mode = config.GatewayModeControlPlane
+		options.SandboxProxyDomains = []string{"sandbox.example"}
+	})
+	handler := server.Handler()
+
+	// Local endpoints remain local on the control-plane listener.
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/health", http.StatusNoContent},
+		{"/metrics", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("GET %s status = %d, want %d", tc.path, rec.Code, tc.want)
+		}
+	}
+
+	// Control-plane auth is enforced.
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/nodes", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /nodes = %d, want 401", unauthRec.Code)
+	}
+
+	// Authenticated control-plane routes work and strip stray proxy routing headers.
+	createReq := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(`{"templateID":"base"}`))
+	createReq.Header.Set(headerAPIKey, testAPIKey)
+	createReq.Header.Set(headerSandboxID, "stray-sbx")
+	createReq.Header.Set(headerTargetPort, "8080")
+	createRec := httptest.NewRecorder()
+	handler.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated || scheduleCalls != 1 || recordCalls != 1 {
+		t.Fatalf("POST /sandboxes status=%d schedule=%d record=%d", createRec.Code, scheduleCalls, recordCalls)
+	}
+	seenCreate := <-upstreamSeen
+	if seenCreate.path != "/sandboxes" || seenCreate.sandboxHdr != "" || seenCreate.portHdr != "" {
+		t.Fatalf("POST /sandboxes forwarded unexpected request: %+v", seenCreate)
+	}
+
+	pauseReq := httptest.NewRequest(http.MethodPost, "/sandboxes/sbx-1/pause", nil)
+	pauseReq.Header.Set(headerAPIKey, testAPIKey)
+	pauseReq.Header.Set(headerSandboxID, "stray-sbx")
+	pauseReq.Header.Set(headerTargetPort, "8080")
+	pauseRec := httptest.NewRecorder()
+	handler.ServeHTTP(pauseRec, pauseReq)
+	if pauseRec.Code != http.StatusOK || lookupCalls != 1 {
+		t.Fatalf("POST /sandboxes/sbx-1/pause status=%d lookup=%d", pauseRec.Code, lookupCalls)
+	}
+	seenPause := <-upstreamSeen
+	if seenPause.path != "/sandboxes/sbx-1/pause" || seenPause.sandboxHdr != "" || seenPause.portHdr != "" {
+		t.Fatalf("POST /sandboxes/sbx-1/pause forwarded unexpected request: %+v", seenPause)
+	}
+
+	volReq := httptest.NewRequest(http.MethodGet, "/volumes", nil)
+	volReq.Header.Set(headerAPIKey, testAPIKey)
+	volRec := httptest.NewRecorder()
+	handler.ServeHTTP(volRec, volReq)
+	if volRec.Code != http.StatusOK || agnosticCalls != 1 {
+		t.Fatalf("GET /volumes status=%d agnostic=%d", volRec.Code, agnosticCalls)
+	}
+	<-upstreamSeen
+
+	// Malformed sandbox host still returns 400.
+	badHostReq := httptest.NewRequest(http.MethodGet, "/files", nil)
+	badHostReq.Host = "badport-sbx1.sandbox.example"
+	badHostRec := httptest.NewRecorder()
+	handler.ServeHTTP(badHostRec, badHostReq)
+	if badHostRec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed sandbox host status = %d, want 400", badHostRec.Code)
+	}
+
+	// All data-plane entry points (host-based, /proxy, and header-routed unmatched paths/CONNECT)
+	// are rejected with 404 without touching LookupNode or Schedule.
+	prevSchedule, prevLookup := scheduleCalls, lookupCalls
+	rejectedCases := []struct {
+		name string
+		req  func() *http.Request
+	}{
+		{
+			name: "host-routed app path",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/files", nil)
+				r.Host = "8080-sbx1.sandbox.example"
+				return r
+			},
+		},
+		{
+			name: "host-routed overlapping control-plane path",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(`{}`))
+				r.Host = "8080-sbx1.sandbox.example"
+				return r
+			},
+		},
+		{
+			name: "host-routed health path",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/health", nil)
+				r.Host = "8080-sbx1.sandbox.example"
+				return r
+			},
+		},
+		{
+			name: "host-routed CONNECT",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodConnect, "8080-sbx1.sandbox.example:443", nil)
+				r.Host = "8080-sbx1.sandbox.example:443"
+				return r
+			},
+		},
+		{
+			name: "unrouted CONNECT",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodConnect, "api.example:443", nil)
+				r.Host = "api.example:443"
+				return r
+			},
+		},
+		{
+			name: "explicit /proxy prefix",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/proxy/files", nil)
+				r.Header.Set(headerSandboxID, "sbx1")
+				r.Header.Set(headerTargetPort, "8080")
+				return r
+			},
+		},
+		{
+			name: "explicit /proxy without headers",
+			req: func() *http.Request {
+				return httptest.NewRequest(http.MethodGet, "/proxy", nil)
+			},
+		},
+		{
+			name: "header-routed unmatched path",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/files", nil)
+				r.Header.Set(headerSandboxID, "sbx1")
+				r.Header.Set(headerTargetPort, "8080")
+				return r
+			},
+		},
+		{
+			name: "header-routed health path",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/health", nil)
+				r.Header.Set(headerSandboxID, "sbx1")
+				r.Header.Set(headerTargetPort, "8080")
+				return r
+			},
+		},
+		{
+			name: "header-routed CONNECT",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodConnect, "api.example:443", nil)
+				r.Host = "api.example:443"
+				r.Header.Set(headerSandboxID, "sbx1")
+				r.Header.Set(headerTargetPort, "8080")
+				return r
+			},
+		},
+	}
+
+	for _, tc := range rejectedCases {
+		for _, withKey := range []bool{false, true} {
+			req := tc.req()
+			if withKey {
+				req.Header.Set(headerAPIKey, testAPIKey)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s (withKey=%v): status = %d, want 404", tc.name, withKey, rec.Code)
+			}
+		}
+	}
+	if scheduleCalls != prevSchedule || lookupCalls != prevLookup || len(upstreamSeen) != 0 {
+		t.Fatalf("data-plane requests in control_plane mode invoked scheduler or upstream: schedule=%d/%d lookup=%d/%d upstream=%d",
+			scheduleCalls, prevSchedule, lookupCalls, prevLookup, len(upstreamSeen))
+	}
+}
+
+func TestGatewayDataPlaneOnlyMode(t *testing.T) {
+	type observedUpstream struct {
+		method     string
+		uri        string
+		host       string
+		sandboxHdr string
+		portHdr    string
+	}
+	upstreamSeen := make(chan observedUpstream, 16)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			conn, brw, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			_, _ = fmt.Fprint(brw, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			_ = brw.Flush()
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(brw, buf); err == nil {
+				_, _ = brw.Write([]byte("pong:" + string(buf)))
+				_ = brw.Flush()
+			}
+			return
+		}
+		if isWebSocketRequest(r) {
+			conn, brw, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			_, _ = fmt.Fprintf(brw,
+				"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+				websocketAccept(r.Header.Get("Sec-WebSocket-Key")),
+			)
+			_ = brw.Flush()
+			_, _ = brw.Write([]byte("ws-ok"))
+			_ = brw.Flush()
+			return
+		}
+		upstreamSeen <- observedUpstream{
+			method:     r.Method,
+			uri:        r.URL.RequestURI(),
+			host:       r.Host,
+			sandboxHdr: r.Header.Get(headerSandboxID),
+			portHdr:    r.Header.Get(headerTargetPort),
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("dp-ok"))
+	}))
+	defer upstream.Close()
+
+	lookupCalls := 0
+	queryOnlyScheduler := stubSchedulerClient{
+		lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			lookupCalls++
+			return &schedulerv1.LookupNodeResponse{
+				Node: &schedulerv1.Node{NodeId: "node-" + req.GetSandboxId(), Endpoint: upstream.URL},
+			}, nil
+		},
+	}
+
+	server, err := NewServer(zap.NewNop(), nil, ServerOptions{
+		Mode:                     config.GatewayModeDataPlane,
+		RequestTimeout:           2 * time.Second,
+		MaxResponseSize:          1024,
+		SandboxProxyDomains:      []string{"sandbox.example"},
+		QueryOnlySchedulerClient: queryOnlyScheduler,
+	})
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	gwServer := httptest.NewServer(server.Handler())
+	defer gwServer.Close()
+
+	// Local endpoints work without API key or primary scheduler.
+	resp, err := http.Get(gwServer.URL + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("GET /health status = %d, want 204", resp.StatusCode)
+	}
+	resp, err = http.Get(gwServer.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /metrics status = %d, want 404", resp.StatusCode)
+	}
+
+	// Host-routed HTTP request (including /health on a sandbox host) forwards raw path to sandbox.
+	for _, path := range []string{"/app/items?limit=1", "/health"} {
+		req, _ := http.NewRequest(http.MethodGet, gwServer.URL+path, nil)
+		req.Host = "8080-sbx1.sandbox.example"
+		res, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("host-routed %s status = %d, want 200", path, res.StatusCode)
+		}
+		seen := <-upstreamSeen
+		if seen.uri != path || seen.sandboxHdr != "sbx1" || seen.portHdr != "8080" {
+			t.Fatalf("host-routed %s upstream = %+v", path, seen)
+		}
+	}
+
+	// Header-routed HTTP requests — including paths that overlap control-plane endpoints —
+	// are rewritten under /proxy/... so they can only reach guest ports, never node control-plane handlers.
+	for _, tc := range []struct {
+		method  string
+		path    string
+		wantURI string
+	}{
+		{http.MethodGet, "/files/readme.txt", "/proxy/files/readme.txt"},
+		{http.MethodGet, "/proxy/files/readme.txt", "/proxy/files/readme.txt"},
+		{http.MethodPost, "/sandboxes", "/proxy/sandboxes"},
+		{http.MethodDelete, "/sandboxes/sbx1", "/proxy/sandboxes/sbx1"},
+	} {
+		req, _ := http.NewRequest(tc.method, gwServer.URL+tc.path, nil)
+		req.Header.Set(headerSandboxID, "sbx1")
+		req.Header.Set(headerTargetPort, "49983")
+		res, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("header-routed %s %s status = %d, want 200", tc.method, tc.path, res.StatusCode)
+		}
+		seen := <-upstreamSeen
+		if seen.uri != tc.wantURI || seen.sandboxHdr != "sbx1" || seen.portHdr != "49983" {
+			t.Fatalf("header-routed %s %s upstream = %+v, want URI %q", tc.method, tc.path, seen, tc.wantURI)
+		}
+	}
+
+	// Incomplete proxy routing headers still return 400.
+	incompleteReq, _ := http.NewRequest(http.MethodGet, gwServer.URL+"/files", nil)
+	incompleteReq.Header.Set(headerSandboxID, "sbx1")
+	incompleteRes, err := http.DefaultClient.Do(incompleteReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incompleteRes.Body.Close()
+	if incompleteRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("incomplete header route status = %d, want 400", incompleteRes.StatusCode)
+	}
+
+	// WebSocket and HTTP CONNECT work in data_plane mode.
+	gwAddr := strings.TrimPrefix(gwServer.URL, "http://")
+	wsConn, err := net.DialTimeout("tcp", gwAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.Close()
+	_ = wsConn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = fmt.Fprint(wsConn, "GET /ws HTTP/1.1\r\nHost: 8080-sbx1.sandbox.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+	wsReader := bufio.NewReader(wsConn)
+	wsResp, err := http.ReadResponse(wsReader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wsResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("WebSocket status = %d, want 101", wsResp.StatusCode)
+	}
+	wsPayload := make([]byte, 5)
+	if _, err := io.ReadFull(wsReader, wsPayload); err != nil || string(wsPayload) != "ws-ok" {
+		t.Fatalf("WebSocket payload = %q, err = %v", string(wsPayload), err)
+	}
+
+	connectConn, err := net.DialTimeout("tcp", gwAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connectConn.Close()
+	_ = connectConn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = fmt.Fprint(connectConn, "CONNECT 8080-sbx1.sandbox.example:443 HTTP/1.1\r\nHost: 8080-sbx1.sandbox.example:443\r\n\r\n")
+	connectReader := bufio.NewReader(connectConn)
+	connectResp, err := http.ReadResponse(connectReader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if connectResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", connectResp.StatusCode)
+	}
+	_, _ = connectConn.Write([]byte("ping"))
+	tunnelReply := make([]byte, 9)
+	if _, err := io.ReadFull(connectReader, tunnelReply); err != nil || string(tunnelReply) != "pong:ping" {
+		t.Fatalf("CONNECT reply = %q, err = %v", string(tunnelReply), err)
+	}
+
+	// All unrouted / control-plane requests return 404 Not Found even when X-API-Key is provided.
+	prevLookups := lookupCalls
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/nodes"},
+		{http.MethodGet, "/nodes/node-a"},
+		{http.MethodGet, "/sandboxes"},
+		{http.MethodGet, "/v2/sandboxes"},
+		{http.MethodPost, "/sandboxes"},
+		{http.MethodDelete, "/sandboxes/sbx1"},
+		{http.MethodPost, "/sandboxes/sbx1/pause"},
+		{http.MethodGet, "/snapshots"},
+		{http.MethodDelete, "/snapshots/snap-1"},
+		{http.MethodGet, "/volumes"},
+		{http.MethodPost, "/api-keys"},
+		{http.MethodGet, "/unmatched"},
+	} {
+		for _, withKey := range []bool{false, true} {
+			req, _ := http.NewRequest(tc.method, gwServer.URL+tc.path, nil)
+			if withKey {
+				req.Header.Set(headerAPIKey, testAPIKey)
+			}
+			res, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatal(doErr)
+			}
+			res.Body.Close()
+			if res.StatusCode != http.StatusNotFound {
+				t.Fatalf("data_plane %s %s (withKey=%v) = %d, want 404", tc.method, tc.path, withKey, res.StatusCode)
+			}
+		}
+	}
+
+	unroutedConnect, err := net.DialTimeout("tcp", gwAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unroutedConnect.Close()
+	_ = unroutedConnect.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = fmt.Fprint(unroutedConnect, "CONNECT api.example:443 HTTP/1.1\r\nHost: api.example:443\r\nX-API-Key: "+testAPIKey+"\r\n\r\n")
+	unroutedResp, err := http.ReadResponse(bufio.NewReader(unroutedConnect), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unroutedResp.Body.Close()
+	if unroutedResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unrouted CONNECT status = %d, want 404", unroutedResp.StatusCode)
+	}
+	if lookupCalls != prevLookups || len(upstreamSeen) != 0 {
+		t.Fatalf("unrouted requests in data_plane mode invoked LookupNode (%d vs %d) or upstream (%d)",
+			lookupCalls, prevLookups, len(upstreamSeen))
 	}
 }
