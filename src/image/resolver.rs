@@ -58,6 +58,11 @@ pub struct ResolvedBlockImage {
     pub raw_config: Option<serde_json::Value>,
 }
 
+enum OciSource {
+    PreferPublished,
+    Registry,
+}
+
 pub struct ImageResolver {
     published: Option<PublishedImageStore>,
     cache: Arc<ImageCacheService>,
@@ -321,7 +326,10 @@ impl ImageResolver {
         team: TeamId,
         image_ref: &str,
     ) -> ImageResult<ResolvedBlockImage> {
-        Ok(self.resolve_inner(team, image_ref, None).await?.0)
+        Ok(self
+            .resolve_inner(team, image_ref, None, OciSource::Registry)
+            .await?
+            .0)
     }
 
     /// Resolves `image_ref`. Images pulled with request credentials are never
@@ -332,7 +340,9 @@ impl ImageResolver {
         image_ref: &str,
         auth: Option<&RegistryAuth>,
     ) -> ImageResult<ResolvedBlockImage> {
-        let (resolved, pulled) = self.resolve_inner(team, image_ref, auth).await?;
+        let (resolved, pulled) = self
+            .resolve_inner(team, image_ref, auth, OciSource::PreferPublished)
+            .await?;
         if let Some((tag, manifest_digest)) = pulled.filter(|(tag, _)| self.publishes_pulled(tag)) {
             self.spawn_pulled_publication(team, tag, manifest_digest, &resolved);
         }
@@ -346,7 +356,9 @@ impl ImageResolver {
         team: TeamId,
         image_ref: &str,
     ) -> ImageResult<(ImageTag, PulledPublication)> {
-        let (resolved, pulled) = self.resolve_inner(team, image_ref, None).await?;
+        let (resolved, pulled) = self
+            .resolve_inner(team, image_ref, None, OciSource::Registry)
+            .await?;
         let (tag, manifest_digest) = pulled.ok_or_else(|| ImageError::InvalidReference {
             reason: format!(
                 "image '{}' cannot be published; only standard OCI images referenced by tag \
@@ -367,6 +379,7 @@ impl ImageResolver {
         team: TeamId,
         image_ref: &str,
         auth: Option<&RegistryAuth>,
+        source: OciSource,
     ) -> ImageResult<(ResolvedBlockImage, Option<(ImageTag, String)>)> {
         // Bare digests identify repository-owned OverlayBD descriptions, not
         // OCI manifests or node-local conversion cache entries.
@@ -408,6 +421,23 @@ impl ImageResolver {
         };
         let config_path = registry_config.as_ref().map(|config| config.path());
         let arch = detect_arch()?;
+        // Search all eligible published copies before contacting any registry.
+        // Both passes use the same allowed candidates in the same order.
+        if let (OciSource::PreferPublished, None, Some(store)) = (source, auth, &self.published) {
+            for candidate in &candidates {
+                if should_try_overlaybd_referrers(candidate, &self.try_referrers_overlaybd_prefixes)
+                {
+                    continue;
+                }
+                let Some(tag) = pulled_image_tag(candidate) else {
+                    continue;
+                };
+                if let Some(image) = store.resolve_pulled(team, &tag, &arch).await? {
+                    return Ok((image, None));
+                }
+            }
+        }
+
         let mut manifest_failures = Vec::new();
         // Track whether every candidate failed specifically because the
         // registry returned HTTP 404. If so, the overall failure is a user
@@ -1774,6 +1804,148 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oci_tags_reuse_the_teams_published_copy_before_regctl() -> Result<()> {
+        use crate::image::test_support::write_built_image;
+        use crate::metadata::test_meta;
+        use crate::repository::backends::PosixFsRepository;
+
+        let shared = TempDir::new()?;
+        let node_a = TempDir::new()?;
+        let node_b = TempDir::new()?;
+        let repository = Arc::new(PosixFsRepository::new(shared.path().join("repository")));
+        let (_server, meta) = test_meta(shared.path()).await;
+        let publisher = local_resolver(&node_a)
+            .0
+            .with_repository(repository.clone(), meta.clone())
+            .with_pulled_image_publication();
+        let mut reader = local_resolver(&node_b).0.with_repository(repository, meta);
+        reader.publish_pulled_images = false;
+        reader.regctl_binary = fake_regctl(node_b.path(), "", "[http 404]", 1);
+
+        let short = "python:3.12";
+        let docker = "docker.io/library/python:3.12";
+        let ghcr = "ghcr.io/python:3.12";
+        let config = write_built_image(node_a.path()).await?;
+        // With only GHCR published, skip Docker Hub entirely. Once both
+        // copies exist, Docker Hub wins in the default search order.
+        for reference in [ghcr, docker] {
+            let tag = ImageTag::parse(reference)?;
+            let source = crate::digest::sha256_digest(reference.as_bytes());
+            let pulled = ResolvedBlockImage {
+                image_ref: format!("{}@{source}", tag.name().as_ref()),
+                overlaybd_config_path: config.clone(),
+                layers: Default::default(),
+                base_context: Default::default(),
+                raw_config: Some(json!({"Cmd": [reference]})),
+            };
+            let PulledPublication::Published(digest) = publisher
+                .publish_pulled_now(DEFAULT_TEAM_ID, &tag, &source, &pulled)
+                .await?
+            else {
+                panic!("expected a publication")
+            };
+            let image = reader.resolve(DEFAULT_TEAM_ID, short).await?;
+            assert_eq!(image.image_ref, digest);
+            assert_eq!(image.raw_config, pulled.raw_config);
+            assert!(!node_b.path().join("argv").exists());
+        }
+
+        // A qualified name only considers its own registry.
+        for reference in [ghcr, docker] {
+            let image = reader.resolve(DEFAULT_TEAM_ID, reference).await?;
+            assert_eq!(image.raw_config, Some(json!({"Cmd": [reference]})));
+        }
+        reader.search_registries.reverse();
+        let image = reader.resolve(DEFAULT_TEAM_ID, short).await?;
+        assert_eq!(image.raw_config, Some(json!({"Cmd": [ghcr]})));
+        reader.allowed_registries = Some(vec!["docker.io".into()]);
+        let image = reader.resolve(DEFAULT_TEAM_ID, short).await?;
+        assert_eq!(image.raw_config, Some(json!({"Cmd": [docker]})));
+        assert!(matches!(
+            reader.resolve(DEFAULT_TEAM_ID, ghcr).await,
+            Err(ImageError::InvalidReference { .. })
+        ));
+        assert!(!node_b.path().join("argv").exists());
+        reader.allowed_registries = None;
+
+        let source = crate::digest::sha256_digest(docker.as_bytes());
+        let auth = RegistryAuth::General {
+            username: "reader".into(),
+            password: "test".into(),
+        };
+        for result in [
+            reader.resolve(TeamId::new(i64::MAX)?, docker).await,
+            reader
+                .resolve(DEFAULT_TEAM_ID, &format!("{docker}@{source}"))
+                .await,
+            reader
+                .resolve_with_registry_auth(DEFAULT_TEAM_ID, docker, Some(&auth))
+                .await,
+            reader.resolve_unpublished(DEFAULT_TEAM_ID, docker).await,
+        ] {
+            assert!(
+                matches!(result, Err(ImageError::NotFound { .. })),
+                "{result:?}"
+            );
+        }
+        reader.try_referrers_overlaybd_prefixes = vec!["docker.io/".into()];
+        assert!(matches!(
+            reader.resolve(DEFAULT_TEAM_ID, docker).await,
+            Err(ImageError::NotFound { .. })
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_pull_refreshes_a_published_oci_tag() -> Result<()> {
+        use crate::image::test_support::write_built_image;
+        use crate::metadata::test_meta;
+        use crate::repository::backends::PosixFsRepository;
+
+        let root = TempDir::new()?;
+        let (_server, meta) = test_meta(root.path()).await;
+        let repository = Arc::new(PosixFsRepository::new(root.path().join("repository")));
+        let mut resolver = local_resolver(&root)
+            .0
+            .with_repository(repository, meta)
+            .with_pulled_image_publication();
+        let full = "docker.io/library/python:3.12";
+        let config = write_built_image(root.path()).await?;
+        let config: Value = serde_json::from_slice(&std::fs::read(config)?)?;
+
+        // Seed the conversion cache so only the manifest needs a registry call.
+        for version in ["v1", "v2"] {
+            let manifest = json!({
+                "config": {"digest": crate::digest::sha256_digest(version.as_bytes())},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar",
+                            "digest": crate::digest::sha256_digest(b"layer"), "size": 4096}]
+            })
+            .to_string();
+            let source = crate::digest::sha256_digest(manifest.as_bytes());
+            let raw = json!({"Cmd": [version]});
+            let mut metadata = oci_image::parse_oci_container_config(Some(raw.clone()))?;
+            metadata.layers = Some(Default::default());
+            resolver
+                .cache
+                .begin_image_conversion(&source, None)
+                .await?
+                .publish(&config, metadata)
+                .await?;
+            resolver.regctl_binary = fake_regctl(root.path(), &manifest, "", 0);
+            let (_, outcome) = resolver.pull_and_publish(DEFAULT_TEAM_ID, full).await?;
+            assert!(matches!(outcome, PulledPublication::Published(_)));
+            assert_eq!(recorded_argv(root.path()).last().unwrap(), full);
+            std::fs::remove_file(root.path().join("argv"))?;
+            let resolved = resolver.resolve(DEFAULT_TEAM_ID, full).await?;
+            assert_eq!(resolved.raw_config, Some(raw));
+            assert!(!root.path().join("argv").exists());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn pulled_images_are_published_once_per_source_manifest() -> Result<()> {
         use crate::image::test_support::write_built_image;
@@ -1791,7 +1963,7 @@ mod tests {
                 .with_repository(repository.clone(), meta.clone())
                 .with_pulled_image_publication()
         };
-        let (resolver, other) = (publisher(&node_a), publisher(&node_b));
+        let (resolver, mut other) = (publisher(&node_a), publisher(&node_b));
         let tag = ImageTag::parse("docker.io/library/python:3.12")?;
         let mut pulled = ResolvedBlockImage {
             image_ref: "docker.io/library/python@sha256:source".into(),
@@ -1860,8 +2032,13 @@ mod tests {
             json!({}),
         );
         let foreign = meta.put_image(DEFAULT_TEAM_ID, foreign, Vec::new()).await?;
-        meta.put_image_tag(DEFAULT_TEAM_ID, tag.clone(), foreign.clone(), None)
-            .await?;
+        meta.put_image_tag(
+            DEFAULT_TEAM_ID,
+            tag.clone(),
+            foreign.clone(),
+            Some(crate::digest::sha256_digest(b"foreign manifest")),
+        )
+        .await?;
         resolver
             .spawn_pulled_publication(
                 DEFAULT_TEAM_ID,
@@ -1877,6 +2054,20 @@ mod tests {
                 .map(|(entry, _)| entry.image_digest),
             Some(foreign)
         );
+
+        // An implicit lookup skips another architecture. Explicit tags still fail.
+        #[cfg(unix)]
+        {
+            other.regctl_binary = fake_regctl(node_b.path(), "", "[http 404]", 1);
+            assert!(matches!(
+                other.resolve(DEFAULT_TEAM_ID, &tag.to_string()).await,
+                Err(ImageError::NotFound { .. })
+            ));
+        }
+        assert!(matches!(
+            other.resolve(DEFAULT_TEAM_ID, &format!("aenv/{tag}")).await,
+            Err(ImageError::UnsupportedImage { .. })
+        ));
 
         // Without an image config, or without layer storage, nothing is published.
         let fourth = crate::digest::sha256_digest(b"fourth manifest");

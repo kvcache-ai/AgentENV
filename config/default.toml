@@ -119,7 +119,8 @@ try_referrers_overlaybd_prefixes = []
 
 # Publish pulled standard OCI images to the repository in the background,
 # referenced as aenv/<host>/<path>:<tag> (for example
-# aenv/docker.io/library/python:3.12).
+# aenv/docker.io/library/python:3.12). Existing copies are reused even when
+# background publication is disabled. Refresh a tag with aenv pull --image.
 publish_pulled_images = true
 
 # Registry hosts whose pulled images are published. An empty list allows every
