@@ -215,10 +215,10 @@ impl RegistryClient {
     }
 
     /// Whether `regctl` has settings of its own for `host`, such as a
-    /// mirror, a certificate or no TLS. The client knows none of them, so
-    /// `regctl` answers for such a registry. A file that cannot be read or
-    /// is no JSON counts as settings, because `regctl` is the one to report
-    /// it.
+    /// mirror, a certificate, disabled Docker credentials or no TLS. The
+    /// client knows none of them, so `regctl` answers for such a registry.
+    /// A file that cannot be read or is no JSON counts as settings, because
+    /// `regctl` is the one to report it.
     async fn regctl_has_settings(&self, host: &str) -> bool {
         let Some(path) = &self.regctl_config else {
             return false;
@@ -231,7 +231,12 @@ impl RegistryClient {
             return true;
         };
         let for_every_registry = config.get("hostDefault").is_some_and(|all| !all.is_null());
+        let docker_creds_disabled = config
+            .get("dockerCreds")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
         for_every_registry
+            || docker_creds_disabled
             || config
                 .get("hosts")
                 .and_then(|hosts| hosts.get(host))

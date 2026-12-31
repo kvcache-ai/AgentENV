@@ -129,6 +129,22 @@ async fn an_unreadable_regctl_config_leaves_the_registry_to_regctl() {
 }
 
 #[tokio::test]
+async fn a_regctl_config_disabling_docker_creds_leaves_the_registry_to_regctl() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = FakeRegistry::start(FakeRegistryLogin::Basic).await;
+    registry.put_manifest("team/app", "v1", MANIFEST.as_bytes());
+    let docker_config = registry.docker_config(temp.path(), FakeRegistry::PASSWORD);
+    let regctl_config = temp.path().join("regctl.json");
+    std::fs::write(&regctl_config, r#"{"dockerCreds":false}"#).unwrap();
+    let client = RegistryClient::new(vec![docker_config], Some(regctl_config), LONG, true);
+    let image_ref = format!("{}/team/app:v1", registry.host);
+
+    assert_eq!(manifest(&client, &image_ref).await, None);
+    assert_eq!(registry.requests(), 0);
+    assert_eq!(registry.requests_with_login(), 0);
+}
+
+#[tokio::test]
 async fn a_basic_registry_without_a_login_on_the_node_is_left_to_regctl() {
     let registry = FakeRegistry::start(FakeRegistryLogin::Basic).await;
     registry.put_manifest("team/app", "v1", MANIFEST.as_bytes());
