@@ -378,7 +378,11 @@ impl ImageResolver {
                         .into(),
                 });
             }
-            return Ok((self.resolve_tag(team, reference).await?, None));
+            let mut metric =
+                MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "resolve_published_tag");
+            let resolved = self.resolve_tag(team, reference).await;
+            metric.finish(&resolved);
+            return Ok((resolved?, None));
         }
         if trimmed.starts_with("sha256:") {
             if auth.is_some() {
@@ -387,7 +391,11 @@ impl ImageResolver {
                         .into(),
                 });
             }
-            return Ok((self.resolve_published(team, trimmed).await?, None));
+            let mut metric =
+                MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "resolve_published_digest");
+            let resolved = self.resolve_published(team, trimmed).await;
+            metric.finish(&resolved);
+            return Ok((resolved?, None));
         }
         let candidates = image_ref_candidates(
             image_ref,
@@ -1636,6 +1644,10 @@ mod tests {
         let tag = ImageTag::parse("web:v1")?;
         meta.put_image_tag(DEFAULT_TEAM_ID, tag.clone(), first.clone(), None)
             .await?;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets(&[1.0])?
+            .build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let resolved = resolver.resolve(DEFAULT_TEAM_ID, " aenv/web:v1 ").await?;
         // Tags belong to a team; another team's lookup does not find them.
         assert!(matches!(
@@ -1662,14 +1674,27 @@ mod tests {
             resolver.resolve(DEFAULT_TEAM_ID, "aenv/web").await,
             Err(ImageError::NotFound { .. })
         ));
+        let missing = crate::digest::sha256_digest(b"deleted");
+        assert!(matches!(
+            resolver.resolve(DEFAULT_TEAM_ID, &missing).await,
+            Err(ImageError::NotFound { .. })
+        ));
+        let output = recorder.handle().render();
+        for (stage, status, count) in [
+            ("resolve_published_tag", "ok", 2),
+            ("resolve_published_tag", "error", 2),
+            ("resolve_published_digest", "ok", 1),
+            ("resolve_published_digest", "error", 1),
+        ] {
+            let expected = format!(
+                r#"{IMAGE_RESOLVE_STAGE_DURATION}_count{{stage="{stage}",status="{status}"}} {count}"#
+            );
+            assert!(output.lines().any(|line| line == expected), "{output}");
+        }
+
         let gone = ImageTag::parse("web:gone")?;
         assert!(meta
-            .put_image_tag(
-                DEFAULT_TEAM_ID,
-                gone,
-                crate::digest::sha256_digest(b"deleted"),
-                None,
-            )
+            .put_image_tag(DEFAULT_TEAM_ID, gone, missing, None)
             .await
             .is_err());
         for invalid in [

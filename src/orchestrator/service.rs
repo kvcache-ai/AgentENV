@@ -2918,7 +2918,12 @@ where
             debug!("skipping runtime proxy route publication because sandbox handle is stale");
         }
 
-        info!("sandbox launch completed");
+        info!(
+            cpu = runtime_resources.cpu_count,
+            memory_mib = runtime_resources.memory_mib,
+            disk_mib = runtime_resources.disk_size_mib,
+            "sandbox launch completed"
+        );
         Ok(final_metadata)
     }
 

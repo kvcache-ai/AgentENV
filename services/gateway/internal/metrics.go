@@ -217,6 +217,15 @@ func httpStatusLabel(w http.ResponseWriter, ctx context.Context) string {
 	}
 }
 
+// The upstream histogram has no route_source label. Keep sandbox paths
+// separate from control-plane routes even when they share a path.
+func gatewayUpstreamRouteLabel(source routeSource, path string) string {
+	if isDataPlaneRouteSource(source) {
+		return "/proxy/*"
+	}
+	return gatewayRouteLabel(path)
+}
+
 func gatewayRouteLabel(path string) string {
 	trimmed := strings.TrimRight(strings.TrimSpace(path), "/")
 	if trimmed == "" {
@@ -224,7 +233,7 @@ func gatewayRouteLabel(path string) string {
 	}
 
 	switch trimmed {
-	case "/sandboxes", "/sandboxes-cold", "/v2/sandboxes", "/nodes", "/snapshots":
+	case "/sandboxes", "/sandboxes-cold", "/v2/sandboxes", "/images", "/nodes", "/snapshots":
 		return trimmed
 	}
 
@@ -237,11 +246,15 @@ func gatewayRouteLabel(path string) string {
 		if len(parts) == 2 {
 			return "/sandboxes/{sandbox_id}"
 		}
-		if len(parts) == 3 {
+		if len(parts) == 3 && parts[1] != "" {
 			switch parts[2] {
-			case "snapshots", "custom-extension-params", "pause", "resume", "fork":
+			case "timeout", "connect", "snapshots", "custom-extension-params", "pause", "resume", "fork":
 				return "/sandboxes/{sandbox_id}/" + parts[2]
 			}
+		}
+	case "v2":
+		if len(parts) == 4 && parts[1] == "sandboxes" && parts[2] != "" && parts[3] == "connect" {
+			return "/v2/sandboxes/{sandbox_id}/connect"
 		}
 	case "nodes":
 		if len(parts) == 2 {
