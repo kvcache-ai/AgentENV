@@ -1461,6 +1461,30 @@ impl SandboxBackend for QemuSandbox {
         QemuSandbox::stop(self).await
     }
 
+    async fn stop_detached(&mut self) -> (Result<()>, Option<tokio::task::JoinHandle<()>>) {
+        if !self.instance.is_paused() {
+            return (self.stop().await, None);
+        }
+
+        // QMP stop drained guest I/O. Detach disks before resume can reopen
+        // them, then reap QEMU and release mapped memory and networking off-path.
+        self.resources.cancel_startup_prefetch();
+        if let Err(error) = self.instance.start_kill_paused() {
+            return (Err(error), None);
+        }
+        if let Some(envd) = self.envd_instance.take() {
+            envd.invalidate();
+        }
+        if let Err(error) = self
+            .resources
+            .release_before_process_reap(STOP_TIMEOUT)
+            .await
+        {
+            return (Err(error), None);
+        }
+        (Ok(()), self.spawn_teardown())
+    }
+
     async fn freeze_and_snapshot_volumes(&mut self) -> SandboxCaptureResult<()> {
         // Persistent volumes are rejected before launch.
         Ok(())
