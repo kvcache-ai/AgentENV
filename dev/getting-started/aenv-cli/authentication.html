@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-4a9f76f1.js";
+            window.path_to_searchindex_js = "../../searchindex-845c6b16.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-cef4960d.js"></script>
@@ -187,6 +187,12 @@
 <pre><code class="language-bash">aenv auth
 # AENV server URL [http://localhost:8000]: The address of the AgentENV server
 # API key: &lt;the server's configured or generated API key&gt;
+</code></pre>
+<h2 id="https-with-a-private-ca"><a class="header" href="#https-with-a-private-ca">HTTPS with a private CA</a></h2>
+<p><code>aenv</code> reads the system CA store. If you see <code>UnknownIssuer</code>, check that the gateway serves its intermediate certificates and that your system trusts the issuing root CA.</p>
+<p>To use a PEM bundle for a single command, set <code>SSL_CERT_FILE</code> to a bundle
+that includes all the roots you need. This overrides the default CA paths.</p>
+<pre><code class="language-bash">SSL_CERT_FILE=/path/to/ca-bundle.pem aenv ls
 </code></pre>
 
                     </main>
