@@ -318,6 +318,10 @@ impl SandboxBackend for FirecrackerSandbox {
         Some(Arc::new(envd))
     }
 
+    fn process_executor(&self) -> Result<crate::sandbox::Executor> {
+        SandboxExecutor::executor(self)
+    }
+
     async fn start(&mut self) -> Result<()> {
         FirecrackerSandbox::start(self).await
     }
@@ -1288,6 +1292,7 @@ impl FirecrackerSandbox {
                 attached_drives,
                 volume_drive_slots: self.launch.common().volume_drive_slots,
                 physical_extra_drive_count,
+                balloon: None,
                 memory_startup_pack: None,
                 guest_os: crate::types::GuestOs::default(),
                 boot_args: None,

@@ -16,6 +16,7 @@ const ENVD_READY_PROBE_INTERVAL: Duration = Duration::from_millis(100);
   aenv start --cold docker.io/library/ubuntu:24.04 --cpu 2 --mem 2048 --disk-size-mb 8192
   aenv start --cold -d docker.io/library/ubuntu:24.04
   aenv start --cold --backend qemu docker.io/library/ubuntu:24.04
+  aenv start --cold --backend lingcore docker.io/library/ubuntu:24.04
   aenv start my-template --image-mount /workspace=aenv/repo:main
   aenv start my-template --image-mount-ro /mnt/models=aenv/models:v1
 
@@ -28,7 +29,7 @@ pub struct Args {
     #[arg(long)]
     cold: bool,
     /// VMM for a cold start
-    #[arg(long, requires = "cold", value_parser = ["firecracker", "qemu"])]
+    #[arg(long, requires = "cold", value_parser = ["firecracker", "qemu", "lingcore"])]
     backend: Option<String>,
     /// Sandbox TTL in seconds
     #[arg(long, default_value_t = super::DEFAULT_TIMEOUT_SECS)]

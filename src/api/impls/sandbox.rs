@@ -815,9 +815,10 @@ fn cold_start_backend(
     let backend = match body.backend.as_deref() {
         None | Some("firecracker") => return Ok(SandboxBackendKind::Firecracker),
         Some("qemu") => SandboxBackendKind::Qemu,
+        Some("lingcore") => return Ok(SandboxBackendKind::Lingcore),
         Some(other) => {
             return Err(ApiError::bad_request(format!(
-                "unknown sandbox backend '{other}'; expected firecracker or qemu"
+                "unknown sandbox backend '{other}'; expected firecracker, qemu or lingcore"
             )))
         }
     };
@@ -1462,7 +1463,7 @@ impl Sandboxes<()> for ApiImpl {
         };
         let mut resolved_rootfs = resolved_rootfs;
         let guest_os = match backend {
-            SandboxBackendKind::Firecracker => GuestOs::Linux,
+            SandboxBackendKind::Firecracker | SandboxBackendKind::Lingcore => GuestOs::Linux,
             SandboxBackendKind::Qemu => match timer
                 .time(
                     "prepare_qemu_disk",

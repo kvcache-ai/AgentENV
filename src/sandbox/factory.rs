@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use crate::sandbox::backend::{PausedSandboxState, SandboxBackend, SandboxBackendFactory};
 use crate::sandbox::{
-    EnvdAccessToken, FirecrackerSandboxFactory, FreshSandboxBuildSpec, QemuPausedState,
-    QemuSandboxFactory, SandboxBackendKind, SandboxLaunchConfig,
+    EnvdAccessToken, FirecrackerSandboxFactory, FreshSandboxBuildSpec, LingcorePausedState,
+    LingcoreSandboxFactory, QemuPausedState, QemuSandboxFactory, SandboxBackendKind,
+    SandboxLaunchConfig,
 };
 use crate::snapshot::{SnapshotHandle, SnapshotRecord};
 use crate::types::SandboxId;
@@ -24,6 +25,7 @@ pub(crate) const PAUSED_STATE_BACKEND_KEY: &str = "backend";
 pub struct SandboxFactory {
     firecracker: FirecrackerSandboxFactory,
     qemu: QemuSandboxFactory,
+    lingcore: LingcoreSandboxFactory,
 }
 
 impl SandboxFactory {
@@ -35,6 +37,7 @@ impl SandboxFactory {
         Self {
             firecracker,
             qemu: QemuSandboxFactory,
+            lingcore: LingcoreSandboxFactory,
         }
     }
 
@@ -42,6 +45,7 @@ impl SandboxFactory {
         match kind {
             SandboxBackendKind::Firecracker => &self.firecracker,
             SandboxBackendKind::Qemu => &self.qemu,
+            SandboxBackendKind::Lingcore => &self.lingcore,
         }
     }
 }
@@ -85,7 +89,9 @@ impl SandboxBackendFactory for SandboxFactory {
         envd_access_token: Option<EnvdAccessToken>,
         storage_root: &Path,
     ) -> Result<Box<dyn SandboxBackend>> {
-        let backend = if state.downcast_ref::<QemuPausedState>().is_some() {
+        let backend = if state.downcast_ref::<LingcorePausedState>().is_some() {
+            SandboxBackendKind::Lingcore
+        } else if state.downcast_ref::<QemuPausedState>().is_some() {
             SandboxBackendKind::Qemu
         } else {
             SandboxBackendKind::Firecracker
@@ -193,6 +199,31 @@ mod tests {
                 SandboxLaunchConfig::new(SandboxId::new(), snapshot.id.to_string()),
                 root.path(),
             )
+            .unwrap();
+
+        // Lingcore paused states round-trip through decode_paused_state() and
+        // dispatch to the lingcore backend in build_from_paused_state().
+        let app = crate::cfg::AppConfig::default();
+        let common = crate::sandbox::LingcoreCommonConfig::from_app_config(&app).unwrap();
+        let paused = LingcorePausedState::new(crate::sandbox::LingcoreSnapshotConfig {
+            backend: crate::snapshot::LINGCORE_BACKEND.to_string(),
+            common,
+            vm_state_path: root.path().join("state.json"),
+            mem_overlaybd_config: crate::sandbox::OverlaybdConfig {
+                layers: None,
+                image_config_path: root.path().join("mem.json"),
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::Sparse,
+            },
+            mem_virtual_size: 128 << 20,
+            memory_startup_pack: None,
+        });
+        let decoded = factory
+            .decode_paused_state(paused.encode().unwrap())
+            .unwrap();
+        assert!(decoded.downcast_ref::<LingcorePausedState>().is_some());
+        factory
+            .build_from_paused_state(SandboxId::new(), decoded.as_ref(), None, root.path())
             .unwrap();
 
         // States that are not QEMU's are Firecracker's.

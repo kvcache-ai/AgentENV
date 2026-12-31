@@ -752,6 +752,7 @@ impl QemuSandbox {
             attached_drives,
             volume_drive_slots: 0,
             physical_extra_drive_count,
+            balloon: None,
             memory_startup_pack: None,
             guest_os: self.launch.guest_os(),
             boot_args: self.launch.boot_args().map(str::to_owned),

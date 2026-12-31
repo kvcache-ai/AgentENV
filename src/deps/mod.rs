@@ -31,12 +31,17 @@ const MEMORY_BLOCKS_REFILL_SIZE: u32 = 262144;
 const DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Longest wait for the next bytes of a dependency download.
 const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Longest wait for `cargo install` to build the managed `lingcore` binary.
+/// Bounds a stalled Cargo (network or package-cache lock) so it cannot hold
+/// `INSTALL` and block every later launch.
+const LINGCORE_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[derive(Debug, Deserialize)]
 struct SetupDependencyManifest {
     firecracker: ManifestVirtualizationDownloads,
     qemu: ManifestDownload,
     windows_envd: ManifestDownload,
+    lingcore: ManifestVersion,
     kernel: ManifestVirtualizationDownloads,
     tools: ManifestTools,
     overlaybd: OverlaybdDependencyConfig,
@@ -48,6 +53,11 @@ struct SetupDependencyManifest {
 struct ManifestDownload {
     version: String,
     url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestVersion {
+    version: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,6 +301,183 @@ pub(crate) async fn ensure_windows_envd(config: &AppConfig) -> Result<WindowsEnv
         exe: root.join(WINDOWS_ENVD_EXE),
         tools: root.join(WINDOWS_BAKE_TOOLS_DIR),
     })
+}
+
+/// Provision the managed `lingcore` binary with `cargo install` on first use,
+/// so Firecracker-only nodes never build it. An explicit `lingcore.binary_path`
+/// is only validated.
+pub(crate) async fn ensure_lingcore(config: &AppConfig) -> Result<()> {
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if let Some(path) = config.lingcore.binary_path.as_deref() {
+        return validate_explicit_file("lingcore.binary_path", path, true);
+    }
+    let guard = INSTALL.lock().await;
+    let version = &bundled_manifest().lingcore.version;
+    let root = config.deps_path.join("lingcore").join(version);
+    let binary = root.join("bin/lingcore");
+    if binary
+        .try_exists()
+        .context("check managed lingcore binary")?
+    {
+        return validate_explicit_file("lingcore binary", &binary, true);
+    }
+    let parent = root
+        .parent()
+        .context("lingcore install directory has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let staging = StagingDir::new(
+        tempfile::Builder::new()
+            .prefix(".lingcore-")
+            .tempdir_in(parent)
+            .context("create lingcore staging directory")?,
+    );
+    let install_root = staging.path().join("root");
+    info!(version = %version, path = %root.display(), "installing lingcore with cargo");
+    let result = install_lingcore_with_cargo(
+        Path::new("cargo"),
+        version,
+        &install_root,
+        staging.path(),
+        &root,
+        LINGCORE_INSTALL_TIMEOUT,
+    )
+    .await;
+    // Publish is done (or failed); release waiting launches before deleting
+    // Cargo's target directory, which is large enough to block a worker.
+    drop(guard);
+    drop(staging);
+    result
+}
+
+/// Deletes a staging directory on the blocking pool even when the owning future
+/// is cancelled, so a Tokio worker never frees a large build or RAM tree inline.
+pub(crate) struct StagingDir(Option<tempfile::TempDir>);
+
+impl StagingDir {
+    pub(crate) fn new(dir: tempfile::TempDir) -> Self {
+        Self(Some(dir))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.0.as_ref().expect("staging directory present").path()
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let Some(dir) = self.0.take() else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || drop(dir));
+            }
+            Err(_) => drop(dir),
+        }
+    }
+}
+
+/// Move the validated binary into `root/bin/lingcore` atomically.
+///
+/// Renaming the whole install root would fail whenever `root` already holds a
+/// stale `bin/` or Cargo metadata; replacing the single file works either way,
+/// and concurrent installers stay safe because both publish the same version.
+fn publish_lingcore_binary(staged: &Path, root: &Path) -> Result<()> {
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).with_context(|| format!("create {}", bin_dir.display()))?;
+    let target = bin_dir.join("lingcore");
+    std::fs::rename(staged, &target)
+        .with_context(|| format!("install lingcore binary at {}", target.display()))
+}
+
+/// Kills Cargo's whole process group unless disarmed after a normal exit.
+///
+/// `kill_on_drop` only signals Cargo itself; its `rustc` and linker children
+/// would be orphaned and keep writing into the staging directory.
+struct ProcessGroupKill(Option<nix::unistd::Pid>);
+
+impl ProcessGroupKill {
+    fn arm(pgid: u32) -> Option<Self> {
+        i32::try_from(pgid)
+            .ok()
+            .map(|pgid| Self(Some(nix::unistd::Pid::from_raw(pgid))))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupKill {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+async fn install_lingcore_with_cargo(
+    cargo: &Path,
+    version: &str,
+    install_root: &Path,
+    staging: &Path,
+    root: &Path,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let mut command = tokio::process::Command::new(cargo);
+    command
+        .process_group(0)
+        .kill_on_drop(true)
+        .args([
+            "install",
+            "--locked",
+            "--version",
+            &format!("={version}"),
+            "--features",
+            "cli",
+            "--root",
+        ])
+        .arg(install_root)
+        .arg("lingcore")
+        .env("CARGO_TARGET_DIR", staging.join("target"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "cargo is required to install lingcore {version}; install Rust or set [lingcore].binary_path / AENV_LINGCORE_BINARY"
+            )
+        } else {
+            anyhow::Error::new(error).context("run cargo install for lingcore")
+        }
+    })?;
+    // `process_group(0)` makes the child's pid its process group id.
+    let mut group = child.id().and_then(ProcessGroupKill::arm);
+    // On timeout or cancellation the wait future drops (killing Cargo) and
+    // `group` kills any surviving compiler children.
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "cargo install lingcore {version} timed out after {}s",
+                timeout.as_secs()
+            )
+        })?
+        .context("wait for cargo install lingcore")?;
+    if let Some(group) = group.as_mut() {
+        group.disarm();
+    }
+    if !output.status.success() {
+        bail!(
+            "cargo install lingcore {version} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let staged = install_root.join("bin/lingcore");
+    validate_explicit_file("lingcore binary", &staged, true)
+        .context("validate lingcore installed by cargo")?;
+    publish_lingcore_binary(&staged, root)?;
+    info!(path = %root.display(), "lingcore runtime installed");
+    Ok(())
 }
 
 /// Unpack `archive` beside `root`, then replace `root`, which may hold an
@@ -1193,10 +1380,10 @@ fn detect_docker_credential_config() -> Option<PathBuf> {
 mod tests {
     use super::{
         bundled_manifest, ensure_firecracker, ensure_kernel, ensure_legacy_tools_drive,
-        ensure_tools, file_exists_nonempty, install_windows_envd, overlaybd_credential_fields,
-        overlaybd_runtime_oss_config, validate_explicit_file, validate_windows_envd,
-        version_output_mentions_exact_token, write_generated_overlaybd_global_configs,
-        WINDOWS_BAKE_TOOLS,
+        ensure_lingcore, ensure_tools, file_exists_nonempty, install_windows_envd,
+        overlaybd_credential_fields, overlaybd_runtime_oss_config, validate_explicit_file,
+        validate_windows_envd, version_output_mentions_exact_token,
+        write_generated_overlaybd_global_configs, WINDOWS_BAKE_TOOLS,
     };
     use overlaybd::config::{load_global_config, DownloadConfig};
 
@@ -1454,6 +1641,111 @@ mod tests {
         let err =
             overlaybd_runtime_oss_config(&oss).expect_err("blank static credential should fail");
         assert!(err.to_string().contains("backend.oss.access_key_id"));
+    }
+
+    #[tokio::test]
+    async fn existing_managed_lingcore_binary_is_validated_in_place() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let config = crate::cfg::AppConfig {
+            deps_path: temp.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        // A managed binary under the manifest version is reused, not rebuilt.
+        let default_bin = config.resolved_lingcore_binary_path();
+        std::fs::create_dir_all(default_bin.parent().unwrap())?;
+        std::fs::write(&default_bin, "#!/bin/sh\n")?;
+        std::fs::set_permissions(&default_bin, std::fs::Permissions::from_mode(0o644))?;
+        assert!(ensure_lingcore(&config).await.is_err());
+
+        std::fs::set_permissions(&default_bin, std::fs::Permissions::from_mode(0o755))?;
+        ensure_lingcore(&config).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn publish_lingcore_binary_reuses_stale_version_dir() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("lingcore/0.3.0");
+        // Leftover bin/ and Cargo metadata without the executable.
+        std::fs::create_dir_all(root.join("bin"))?;
+        std::fs::write(root.join("bin/stale"), b"old")?;
+        std::fs::write(root.join(".crates.toml"), b"")?;
+
+        for _ in 0..2 {
+            let staged_dir = tempfile::tempdir_in(temp.path())?;
+            let staged = staged_dir.path().join("lingcore");
+            std::fs::write(&staged, "#!/bin/sh\n")?;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+            super::publish_lingcore_binary(&staged, &root)?;
+            super::validate_explicit_file("lingcore binary", &root.join("bin/lingcore"), true)?;
+        }
+        assert!(root.join("bin/stale").is_file());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cargo_install_timeout_kills_process_group() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let pid_file = temp.path().join("grandchild.pid");
+        let fake_cargo = temp.path().join("cargo");
+        std::fs::write(
+            &fake_cargo,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! > \"{}\"\nwait\n",
+                pid_file.display()
+            ),
+        )?;
+        std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755))?;
+
+        let error = super::install_lingcore_with_cargo(
+            &fake_cargo,
+            "0.3.0",
+            &temp.path().join("root"),
+            temp.path(),
+            &temp.path().join("out"),
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)?.trim().parse()?;
+        let pid = nix::unistd::Pid::from_raw(pid);
+        let gone = |pid: nix::unistd::Pid| {
+            nix::sys::signal::kill(pid, None).is_err()
+                || std::fs::read_to_string(format!("/proc/{pid}/status"))
+                    .is_ok_and(|status| status.contains("State:\tZ"))
+        };
+        let mut alive = true;
+        for _ in 0..50 {
+            if gone(pid) {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!alive, "grandchild process {pid} survived the timeout");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_lingcore_binary_is_only_validated() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut config = crate::cfg::AppConfig {
+            deps_path: temp.path().to_path_buf(),
+            ..Default::default()
+        };
+        config.lingcore.binary_path = Some(temp.path().join("missing-lingcore"));
+        assert_eq!(config.resolved_lingcore_version(), "unknown");
+        assert!(ensure_lingcore(&config).await.is_err());
+        Ok(())
     }
 
     #[test]

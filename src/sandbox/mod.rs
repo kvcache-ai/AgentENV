@@ -8,6 +8,7 @@ mod factory;
 mod firecracker;
 mod guest_metadata;
 mod guest_volumes;
+mod lingcore;
 pub(crate) mod logs;
 mod memory_snapshot;
 mod metrics;
@@ -33,7 +34,9 @@ pub(crate) use custom_extension::{
 pub use crate::types::RuntimeArtifactSet;
 use crate::types::{ImageConfigs, SandboxId};
 
-pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND, QEMU_BACKEND};
+pub use crate::snapshot::{
+    SnapshotRuntimeManifest, FIRECRACKER_BACKEND, LINGCORE_BACKEND, QEMU_BACKEND,
+};
 pub use crate::types::{
     normalize_mount_path, normalize_mount_path_for_drive, validate_drive_id, validate_mount_path,
     validate_sub_path, ExtraDrive, ExtraDriveKind,
@@ -54,6 +57,10 @@ pub use firecracker::{
     FirecrackerSnapshotConfig,
 };
 pub use guest_metadata::GuestMetadata;
+pub use lingcore::{
+    LingcoreCommonConfig, LingcorePausedState, LingcoreSandbox, LingcoreSandboxConfig,
+    LingcoreSandboxFactory, LingcoreSnapshotConfig,
+};
 pub use logs::SandboxLogEntry;
 pub use metrics::SandboxMetric;
 pub(crate) use network::{prepare_runtime as prepare_network_runtime, NetworkManager};
@@ -67,6 +74,7 @@ pub use qemu::{
     UnsupportedDisk,
 };
 pub use runtime_versions::probe_runtime_versions;
+pub(crate) use runtime_versions::{probe_guest_versions, probe_vmm_version};
 pub(crate) use tools_image::resolve_tools_image;
 pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
 
@@ -77,6 +85,7 @@ pub enum SandboxBackendKind {
     #[default]
     Firecracker,
     Qemu,
+    Lingcore,
 }
 
 impl SandboxBackendKind {
@@ -84,10 +93,10 @@ impl SandboxBackendKind {
     pub fn of_snapshot(
         snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
     ) -> Self {
-        if snapshot.manifest.runtime_manifest().backend == QEMU_BACKEND {
-            Self::Qemu
-        } else {
-            Self::Firecracker
+        match snapshot.manifest.runtime_manifest().backend.as_str() {
+            QEMU_BACKEND => Self::Qemu,
+            LINGCORE_BACKEND => Self::Lingcore,
+            _ => Self::Firecracker,
         }
     }
 }

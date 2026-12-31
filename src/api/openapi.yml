@@ -838,7 +838,7 @@ components:
       properties:
         backend:
           type: string
-          enum: [firecracker, qemu]
+          enum: [firecracker, qemu, lingcore]
           description: >
             VMM that runs the sandbox. Defaults to firecracker.
         image:

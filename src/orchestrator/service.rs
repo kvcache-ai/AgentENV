@@ -3544,6 +3544,10 @@ fn configured_runtime_versions(backend: SandboxBackendKind) -> SnapshotRuntimeVe
             config.resolved_qemu_kernel_version(),
             config.resolved_qemu_version(),
         ),
+        SandboxBackendKind::Lingcore => (
+            config.resolved_kernel_version(),
+            config.resolved_lingcore_version(),
+        ),
     };
     SnapshotRuntimeVersions::new(
         kernel_version.to_string(),

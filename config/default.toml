@@ -250,6 +250,32 @@ poll_ms = 3
 # AgentENV creates a node-local seed under $AENV_HOME/secrets. Configure the
 # same explicit value on every node when cross-node sandbox recovery is required.
 # access_token_hash_seed = "replace-with-a-secret"
+
+[lingcore]
+# Use an existing lingcore executable. When unset, AgentENV installs the version
+# pinned in config/deps_manifest.toml with `cargo install` into
+# $AENV_DEPS_PATH/lingcore/<version>/bin/lingcore on first use.
+# AENV_LINGCORE_BINARY overrides this value.
+# binary_path = "/opt/agentenv/bin/lingcore"
+# Per-sandbox work directory and persistent serial output directory.
+# work_dir = "$AENV_HOME/lingcore-work"
+# serial_dir = "$AENV_HOME/logs/serial"
+# Set a non-empty level (e.g. "Info") to capture guest serial and VMM diagnostics.
+# log_level = "Info"
+# Maximum control-socket wait in seconds and polling interval in milliseconds.
+socket_timeout_secs = 3
+socket_poll_ms = 1
+# Attach a virtio-balloon device for guest free-page reporting.
+balloon = true
+# Pass --seccomp errno to confine VMM threads. Set false only for hosts with a
+# known seccomp compatibility requirement.
+confine = true
+# Complete kernel command line passed to guest VMs. Editing it replaces the
+# shipped boot and DAMON reclaim settings; it does not append to them.
+boot_args = "console=ttyS0 reboot=k panic=1 pci=off mitigations=off init=/init page_reporting.page_reporting_order=6 damon_reclaim.enabled=Y damon_reclaim.min_age=100000 damon_reclaim.quota_ms=20 damon_reclaim.quota_sz=1073741824 damon_reclaim.quota_reset_interval_ms=500 damon_reclaim.wmarks_high=990 damon_reclaim.wmarks_mid=990 damon_reclaim.wmarks_low=200 damon_reclaim.skip_anon=Y damon_reclaim.wmarks_interval=1000000"
+# Prefix allowlist for cold-start request extraBootArgs. Empty means none.
+# allowed_extra_boot_args_prefixes = ["aenv-custom."]
+
 [volume]
 # Maximum persistent volume size in MiB (256 GiB by default).
 max_size_mb = 262144
