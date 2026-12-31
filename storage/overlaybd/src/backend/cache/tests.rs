@@ -4811,3 +4811,116 @@ async fn test_refill_from_slice_releases_barrier_before_eviction() {
     drop(guard);
     refill.await.expect("refill task");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_auto_eviction_skips_open_entry_holding_bytes_without_deadlock() {
+    const PAGE: u64 = 4096;
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.block_size = PAGE;
+    opt.capacity_bytes = PAGE;
+    opt.open_evict_idle = Duration::from_secs(60);
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let source_a = Arc::new(MockSource::new(vec![0x11; PAGE as usize], Duration::ZERO));
+    let file_a = backend
+        .open_file("file-a", source_a)
+        .await
+        .expect("open file-a");
+    file_a
+        .refill_from_slice(0, &[0x11; PAGE as usize])
+        .await
+        .expect("fill file-a");
+    let entry_a = backend
+        .get_cache_entry(&super::cache_key_digest("file-a"))
+        .expect("entry-a");
+    let bytes_a = file_a.read_at(0, PAGE as usize).await.expect("read file-a");
+    assert_eq!(bytes_a[0], 0x11);
+    assert!(
+        entry_a.refill_eviction_barrier.try_write().is_err(),
+        "expected held Bytes from file-a to retain the read permit"
+    );
+    // Age open entry A past open_evict_idle so Tier-2 eviction targets it.
+    entry_a.last_access_nanos.store(1, Ordering::Relaxed);
+
+    // Reading file B triggers eviction_inner() while bytes_a holds A's read permit.
+    let source_b = Arc::new(MockSource::new(vec![0x22; PAGE as usize], Duration::ZERO));
+    let file_b = backend
+        .open_file("file-b", source_b)
+        .await
+        .expect("open file-b");
+    let bytes_b = tokio::time::timeout(Duration::from_secs(2), file_b.read_at(0, PAGE as usize))
+        .await
+        .expect("auto eviction deadlocked on busy open entry A")
+        .expect("read file-b");
+    assert_eq!(bytes_b[0], 0x22);
+    assert_eq!(entry_a.total_cached_bytes(), PAGE);
+    assert_eq!(bytes_a[0], 0x11);
+
+    // Once bytes_a is dropped, Tier-2 eviction reclaims A normally.
+    drop(bytes_a);
+    backend.eviction_inner().await;
+    assert_eq!(entry_a.total_cached_bytes(), 0);
+    drop(file_b);
+    drop(file_a);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_auto_eviction_skips_closed_entry_holding_bytes_without_deadlock() {
+    const PAGE: u64 = 4096;
+    let tmp = tempdir().expect("create tempdir");
+    let mut opt = test_options(tmp.path());
+    opt.block_size = PAGE;
+    opt.capacity_bytes = PAGE;
+    opt.open_evict_idle = Duration::ZERO;
+
+    let backend = FileCacheBackend::with_options(opt).await.expect("backend");
+    let source_a = Arc::new(MockSource::new(vec![0x33; PAGE as usize], Duration::ZERO));
+    let file_a = backend
+        .open_file("closed-a", source_a)
+        .await
+        .expect("open closed-a");
+    file_a
+        .refill_from_slice(0, &[0x33; PAGE as usize])
+        .await
+        .expect("fill closed-a");
+    let entry_a = backend
+        .get_cache_entry(&super::cache_key_digest("closed-a"))
+        .expect("entry-a");
+    let bytes_a = file_a
+        .read_at(0, PAGE as usize)
+        .await
+        .expect("read closed-a");
+    assert_eq!(bytes_a[0], 0x33);
+    assert!(
+        entry_a.refill_eviction_barrier.try_write().is_err(),
+        "expected held Bytes from closed-a to retain the read permit"
+    );
+    // Close file A while still holding its zero-copy Bytes so Tier-1 targets it.
+    drop(file_a);
+    entry_a.last_access_nanos.store(1, Ordering::Relaxed);
+
+    let source_b = Arc::new(MockSource::new(vec![0x44; PAGE as usize], Duration::ZERO));
+    let file_b = backend
+        .open_file("file-b", source_b)
+        .await
+        .expect("open file-b");
+    let bytes_b = tokio::time::timeout(Duration::from_secs(2), file_b.read_at(0, PAGE as usize))
+        .await
+        .expect("auto eviction deadlocked on busy closed entry A")
+        .expect("read file-b");
+    assert_eq!(bytes_b[0], 0x44);
+    assert!(backend
+        .get_cache_entry(&super::cache_key_digest("closed-a"))
+        .is_some());
+    assert_eq!(entry_a.total_cached_bytes(), PAGE);
+    assert_eq!(bytes_a[0], 0x33);
+
+    // Once bytes_a is dropped, Tier-1 eviction reclaims closed-a normally.
+    drop(bytes_a);
+    backend.eviction_inner().await;
+    assert!(backend
+        .get_cache_entry(&super::cache_key_digest("closed-a"))
+        .is_none());
+    drop(file_b);
+}
