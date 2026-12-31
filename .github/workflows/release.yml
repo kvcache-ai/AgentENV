@@ -345,6 +345,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve runtime source commit
+        id: revision
+        run: |
+          commit="$(git rev-parse --short HEAD)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
       - name: Build and push server image
         uses: docker/build-push-action@v7
         with:
@@ -354,6 +360,7 @@ jobs:
           push: true
           build-args: |
             AENV_VIRTUALIZATION_MODE=kvm
+            AENV_GIT_COMMIT=${{ steps.revision.outputs.commit }}
             CARGO_PROFILE=dist
           tags: |
             ghcr.io/${{ env.OWNER }}/aenv-server:${{ github.ref_name }}-${{ matrix.arch }}
@@ -423,6 +430,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve runtime source commit
+        id: revision
+        run: |
+          commit="$(git rev-parse --short HEAD)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
       - name: Build and push PVM image
         uses: docker/build-push-action@v7
         with:
@@ -433,5 +446,6 @@ jobs:
           cache-from: type=gha,scope=agentenv-runtime
           build-args: |
             AENV_VIRTUALIZATION_MODE=pvm
+            AENV_GIT_COMMIT=${{ steps.revision.outputs.commit }}
             CARGO_PROFILE=dist
           tags: ${{ contains(github.ref_name, '-') && format('ghcr.io/{0}/aenv-server:{1}-pvm', env.OWNER, github.ref_name) || format('ghcr.io/{0}/aenv-server:{1}-pvm,ghcr.io/{0}/aenv-server:latest-pvm', env.OWNER, github.ref_name) }}

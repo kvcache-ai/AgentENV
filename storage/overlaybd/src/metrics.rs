@@ -216,6 +216,10 @@ pub(crate) fn record_registry_read_retry(operation: RemoteReadOperation) {
     .increment(1);
 }
 
+pub(crate) fn record_cache_checksum_mismatch() {
+    ::metrics::counter!("agentenv_overlaybd_cache_checksum_mismatches_total").increment(1);
+}
+
 fn classify_remote_read_error(cause: &(dyn Error + 'static)) -> Option<RemoteReadStatus> {
     if cause.is::<tokio::time::error::Elapsed>() {
         return Some(RemoteReadStatus::Timeout);

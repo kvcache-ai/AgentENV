@@ -26,6 +26,8 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: metrics
+              containerPort: 9102
           env:
             - name: AENV_API_KEY
               valueFrom:

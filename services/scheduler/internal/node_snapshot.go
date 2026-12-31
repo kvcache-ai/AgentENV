@@ -88,17 +88,18 @@ send:
 // adminNodeResponse mirrors the agentenv server admin GET /nodes entry
 // (openapi: Node). Field names follow the API's camelCase JSON.
 type adminNodeResponse struct {
-	Version            string `json:"version"`
-	Commit             string `json:"commit"`
-	ID                 string `json:"id"`
-	ServiceInstanceID  string `json:"serviceInstanceID"`
-	ClusterID          string `json:"clusterID"`
-	SandboxCount       uint32 `json:"sandboxCount"`
-	CreateSuccesses    uint64 `json:"createSuccesses"`
-	CreateFails        uint64 `json:"createFails"`
-	SandboxStartingCnt uint32 `json:"sandboxStartingCount"`
-	SandboxPausedCount uint32 `json:"sandboxPausedCount"`
-	Status             string `json:"status"`
+	Version            string    `json:"version"`
+	Commit             string    `json:"commit"`
+	ID                 string    `json:"id"`
+	ServiceInstanceID  string    `json:"serviceInstanceID"`
+	ClusterID          string    `json:"clusterID"`
+	SandboxCount       uint32    `json:"sandboxCount"`
+	CreateSuccesses    uint64    `json:"createSuccesses"`
+	CreateFails        uint64    `json:"createFails"`
+	SandboxStartingCnt uint32    `json:"sandboxStartingCount"`
+	SandboxPausedCount uint32    `json:"sandboxPausedCount"`
+	Status             string    `json:"status"`
+	StatusChangedAt    time.Time `json:"statusChangedAt"`
 	P2pEndpoint        *struct {
 		Backend string `json:"backend"`
 		Address string `json:"address"`
@@ -147,6 +148,17 @@ func adminStatusToProto(status string) schedulerv1.NodeStatus {
 	}
 }
 
+var nodeAdminClient = &http.Client{
+	Timeout: 5 * time.Second,
+	// Never follow redirects: Go re-sends headers (including
+	// X-API-Key) to the redirect target, which would leak the
+	// admin key. A redirect from a node admin API is an
+	// error, not a hint.
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // NewAdminSnapshotFetcher builds the production NodeSnapshotFetcher (#259,
 // sync-node-snapshots): it pulls GET {endpoint}/nodes for observations and
 // shapes the response as a heartbeat-equivalent request for the shared
@@ -154,26 +166,19 @@ func adminStatusToProto(status string) schedulerv1.NodeStatus {
 // (OpenAPI ApiKeyAuth). The HTTP
 // client is an implementation detail with a bounded per-request timeout;
 // tests inject through the NodeSnapshotFetcher seam, not this constructor.
-func NewAdminSnapshotFetcher(apiKey string) NodeSnapshotFetcher {
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		// Never follow redirects: Go re-sends headers (including
-		// X-API-Key) to the redirect target, which would leak the
-		// admin key (#341 review). A redirect from a node admin API is an
-		// error, not a hint.
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+func NewAdminSnapshotFetcher(apiKey string, registry NodeRegistry) NodeSnapshotFetcher {
 	return func(ctx context.Context, node Node) (*schedulerv1.HeartbeatRequest, time.Time, error) {
 		base := strings.TrimRight(node.Endpoint, "/")
 		// Stamp the capture time before the request: a heartbeat landing
 		// while this request is in flight must count as newer than whatever
 		// the response contains (#341 review).
 		fetchedAt := time.Now()
+		// A status write that finishes during the GET rotates this token.
+		// Reading it after the GET would let an older snapshot undo that write.
+		statusSync := registry.statusSync(node.ID)
 
 		var nodes []adminNodeResponse
-		if err := adminGetJSON(ctx, client, apiKey, base+"/nodes", &nodes); err != nil {
+		if err := adminGetJSON(ctx, nodeAdminClient, apiKey, base+"/nodes", &nodes); err != nil {
 			return nil, time.Time{}, fmt.Errorf("pull %s /nodes: %w", node.ID, err)
 		}
 		var entry *adminNodeResponse
@@ -190,7 +195,9 @@ func NewAdminSnapshotFetcher(apiKey string) NodeSnapshotFetcher {
 			return nil, time.Time{}, fmt.Errorf("pull %s /nodes: node not in admin response", node.ID)
 		}
 
-		return reportFromAdmin(entry), fetchedAt, nil
+		report := reportFromAdmin(entry)
+		report.StatusSyncToken = statusSync.tokenFor(entry.ServiceInstanceID)
+		return report, fetchedAt, nil
 	}
 }
 
@@ -220,6 +227,10 @@ func adminGetJSON(ctx context.Context, client *http.Client, apiKey, url string, 
 // request carrying observations only: pulls never reconcile bindings, so
 // the roster is not mapped (heartbeats deliver it; #341 review).
 func reportFromAdmin(n *adminNodeResponse) *schedulerv1.HeartbeatRequest {
+	var statusChangedAtMs int64
+	if !n.StatusChangedAt.IsZero() {
+		statusChangedAtMs = n.StatusChangedAt.UnixMilli()
+	}
 	var p2p *schedulerv1.P2PEndpoint
 	if n.P2pEndpoint != nil {
 		p2p = &schedulerv1.P2PEndpoint{Backend: n.P2pEndpoint.Backend, Address: n.P2pEndpoint.Address}
@@ -250,6 +261,7 @@ func reportFromAdmin(n *adminNodeResponse) *schedulerv1.HeartbeatRequest {
 		},
 		Snapshot: &schedulerv1.NodeSnapshot{
 			Status:                     adminStatusToProto(n.Status),
+			StatusChangedAtUnixMs:      statusChangedAtMs,
 			AllocatedCpu:               n.Metrics.AllocatedCPU,
 			AllocatedMemoryBytes:       n.Metrics.AllocatedMemoryBytes,
 			CpuPercent:                 n.Metrics.CPUPercent,

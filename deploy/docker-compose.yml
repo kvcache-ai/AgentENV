@@ -9,7 +9,9 @@ x-agentenv-base: &agentenv-base
     AENV_API_KEY:
     AENV_CONFIG_PATH: /workspace/config/default.toml
     AENV_DATABASE_URL: postgresql://agentenv:agentenv@postgres:5432/agentenv
-    AENV_SNAPSHOT_GC_ENABLED: ${AENV_SNAPSHOT_GC_ENABLED:-true}
+    AENV_SNAPSHOT_GC_ENABLED:
+    AENV_SNAPSHOT_GC_INTERVAL_SECS:
+    AENV_SNAPSHOT_GC_BATCH_LIMIT:
     AENV_VIRTUALIZATION_MODE: ${AENV_VIRTUALIZATION_MODE:-kvm}
     API_ADDR: 0.0.0.0:8000
     AENV_UBLK_DAEMON_BINARY_PATH: /usr/local/bin/uvm-ublk-daemon
@@ -56,6 +58,7 @@ services:
       context: ..
       dockerfile: deploy/docker/Dockerfile.agentenv
       args:
+        AENV_GIT_COMMIT: ${AENV_GIT_COMMIT:-}
         APT_MIRROR_BASE: ${APT_MIRROR_BASE:-}
     entrypoint: ["/server"]
     command: ["db", "migrate"]
@@ -66,6 +69,7 @@ services:
     environment: *agentenv-environment
     volumes:
       - ${CONFIG_PATH:-../config/default.toml}:/workspace/config/default.toml:ro
+      - agentenv-snapshot-store:/workspace/env/snapshot-store
     restart: "no"
 
   scheduler:
@@ -122,6 +126,7 @@ services:
       context: ..
       dockerfile: deploy/docker/Dockerfile.agentenv
       args:
+        AENV_GIT_COMMIT: ${AENV_GIT_COMMIT:-}
         APT_MIRROR_BASE: ${APT_MIRROR_BASE:-}
     container_name: agentenv-a
     environment:

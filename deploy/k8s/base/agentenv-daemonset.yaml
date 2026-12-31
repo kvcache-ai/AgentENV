@@ -41,6 +41,9 @@ spec:
         - name: agentenv
           image: agentenv-runtime:latest
           imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: agentenv-snapshot-gc
           env:
             - name: AENV_API_KEY
               valueFrom:
@@ -49,6 +52,12 @@ spec:
                   key: AENV_API_KEY
             - name: AENV_CONFIG_PATH
               value: /workspace/config/agentenv.toml
+            - name: AENV_HOME_PATH
+              value: /workspace/env
+            - name: AENV_DEPS_PATH
+              value: /opt/aenv/deps
+            - name: DOCKER_CONFIG
+              value: /etc/agentenv/docker
             - name: AENV_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -108,7 +117,9 @@ spec:
                   - |
                     echo "preStop: waiting for sandboxes to drain..."
                     while true; do
-                      count=$(curl -sf -H "X-API-Key: ${AENV_API_KEY}" http://localhost:8000/sandboxes | jq 'length') || count=""
+                      # /sandboxes lists only the admin team's sandboxes; the admin-only
+                      # /nodes route counts every team's running sandboxes on this node.
+                      count=$(curl -sf -H "X-API-Key: ${AENV_API_KEY}" http://localhost:8000/nodes | jq '[.[].sandboxCount] | add // 0') || count=""
                       if [ -z "$count" ]; then
                         echo "preStop: failed to query sandbox count, retrying..."
                         sleep 3
@@ -165,6 +176,9 @@ spec:
               readOnly: true
             - name: host-dev
               mountPath: /dev
+            - name: registry-auth
+              mountPath: /etc/agentenv/docker
+              readOnly: true
       volumes:
         - name: workspace
           hostPath:
@@ -177,3 +191,10 @@ spec:
           hostPath:
             path: /dev
             type: Directory
+        - name: registry-auth
+          secret:
+            secretName: agentenv-registry-auth
+            optional: true
+            items:
+              - key: config.json
+                path: config.json

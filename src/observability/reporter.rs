@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{sleep, Instant};
 use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 use tracing::{debug, error, info, trace, warn};
@@ -17,6 +17,8 @@ use crate::orchestrator::{SandboxLifecycleEvent, SandboxLifecycleEventType};
 use crate::p2p::P2pEndpoint;
 use crate::proto::scheduler::{self, scheduler_client::SchedulerClient};
 
+const INITIAL_DISCOVERY_GRACE: Duration = Duration::from_secs(30);
+const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_REPORT_BACKOFF: Duration = Duration::from_secs(60);
 const GRPC_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds the TCP connect of a reconnect, which `GRPC_CALL_TIMEOUT` does not:
@@ -29,8 +31,7 @@ const GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Returned by [`ObservabilityReporter::send_heartbeat`] when the scheduler
 /// rejects the heartbeat because this node's ID is not in its configured node
-/// list. Detected in the reporter loop to emit an `error!`-level log with an
-/// actionable remediation hint rather than a generic transient-failure warning.
+/// list.
 #[derive(Debug, thiserror::Error)]
 #[error("node is not in the scheduler's configured node list")]
 struct HeartbeatNodeNotConfigured;
@@ -39,6 +40,39 @@ struct HeartbeatNodeNotConfigured;
 struct ReporterConfig {
     scheduler_endpoint: String,
     interval: Duration,
+}
+
+struct HostCpuConfigState {
+    config: Option<String>,
+    send: bool,
+    warned_missing: bool,
+}
+
+impl HostCpuConfigState {
+    fn new(config: Option<String>) -> Self {
+        Self {
+            config,
+            send: true,
+            warned_missing: false,
+        }
+    }
+
+    fn payload(&self) -> Option<&str> {
+        if self.send {
+            self.config.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn on_response(&mut self, request_cpu_config: bool) -> bool {
+        self.send = request_cpu_config;
+        if request_cpu_config && self.config.is_none() && !self.warned_missing {
+            self.warned_missing = true;
+            return true;
+        }
+        false
+    }
 }
 
 pub struct ObservabilityReporter {
@@ -102,16 +136,20 @@ impl ObservabilityReporter {
         let mut heartbeat_shutdown_rx = shutdown_rx.clone();
         let mut event_shutdown_rx = shutdown_rx;
         let mut sandbox_event_rx = event_service.subscribe_sandbox_events();
+        let mut draining_rx = service.subscribe_draining();
 
         let heartbeat_join = tokio::spawn(async move {
+            let started_at = Instant::now();
             let mut backoff = config.interval;
             let mut wait = Duration::from_millis(100);
-            let mut pending_cpu_config_json = service.take_cpu_config_json();
+            let mut host_cpu_config = HostCpuConfigState::new(service.take_cpu_config_json());
+            let mut status_sync_token = String::new();
 
             loop {
                 if wait > Duration::ZERO {
                     tokio::select! {
                         _ = sleep(wait) => {}
+                        _ = draining_rx.changed() => {}
                         changed = heartbeat_shutdown_rx.changed() => {
                             if changed.is_err() || *heartbeat_shutdown_rx.borrow() {
                                 info!("observability heartbeat reporter stopping");
@@ -121,47 +159,43 @@ impl ObservabilityReporter {
                     }
                 }
 
-                match Self::send_heartbeat(
+                (wait, backoff) = match Self::send_heartbeat(
                     &config,
                     &service,
                     &scheduler_channel,
-                    &mut pending_cpu_config_json,
+                    host_cpu_config.payload().map(str::to_owned),
                     p2p_endpoint.as_ref(),
+                    &status_sync_token,
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok((request_cpu_config, next_token)) => {
+                        if host_cpu_config.on_response(request_cpu_config) {
+                            warn!(
+                                node_id = %service.node_id(),
+                                "scheduler requested host CPU config, but none is available"
+                            );
+                        }
                         ever_heartbeat_succeeded.store(true, Ordering::Relaxed);
-                        backoff = config.interval;
-                        wait = config.interval;
+                        // A status write finished since the last sample. Send a
+                        // fresh snapshot promptly, including after a lost HTTP reply.
+                        let next_wait = if next_token != status_sync_token && !next_token.is_empty()
+                        {
+                            Duration::ZERO
+                        } else {
+                            config.interval
+                        };
+                        status_sync_token = next_token;
+                        (next_wait, config.interval)
                     }
-                    Err(ref err) if err.is::<HeartbeatNodeNotConfigured>() => {
-                        error!(
-                            node_id = %service.node_id(),
-                            scheduler_endpoint = %config.scheduler_endpoint,
-                            retry_after_secs = backoff.as_secs(),
-                            "scheduler rejected heartbeat: this node is not in the \
-                             scheduler's configured node list — ensure \
-                             AENV_NODE_ID matches a node name in the scheduler \
-                             nodes configuration"
-                        );
-                        wait = backoff;
-                        backoff = cmp::min(backoff.saturating_mul(2), MAX_REPORT_BACKOFF);
-                    }
-                    Err(err) => {
-                        // `{:#}` walks the context chain. Plain `Display` prints only the
-                        // outermost context, which names the step that failed but never
-                        // why: a failed RPC reads the same whether it was refused, timed
-                        // out, or never reached a connection at all.
-                        warn!(
-                            error = %format_args!("{err:#}"),
-                            retry_after_secs = backoff.as_secs(),
-                            "observability heartbeat failed"
-                        );
-                        wait = backoff;
-                        backoff = cmp::min(backoff.saturating_mul(2), MAX_REPORT_BACKOFF);
-                    }
-                }
+                    Err(err) => config.heartbeat_retry_delays(
+                        &err,
+                        service.node_id(),
+                        ever_heartbeat_succeeded.load(Ordering::Relaxed),
+                        started_at.elapsed(),
+                        backoff,
+                    ),
+                };
             }
         });
 
@@ -269,17 +303,18 @@ impl ObservabilityReporter {
         config: &ReporterConfig,
         service: &ObservabilityService,
         scheduler_channel: &Channel,
-        cpu_config_json: &mut Option<String>,
+        cpu_config_json: Option<String>,
         p2p_endpoint: Option<&P2pEndpoint>,
-    ) -> Result<()> {
+        status_sync_token: &str,
+    ) -> Result<(bool, String)> {
         let mut snapshot = service
             .node_snapshot()
             .await
             .context("failed to collect heartbeat snapshot")?;
-        snapshot.machine_info.cpu_config_json = cpu_config_json.clone();
+        snapshot.machine_info.cpu_config_json = cpu_config_json;
         let node_id = snapshot.node_id.clone();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let req = Self::build_heartbeat_request(snapshot, now_ms, p2p_endpoint);
+        let req = Self::build_heartbeat_request(snapshot, now_ms, p2p_endpoint, status_sync_token);
 
         let mut request = Request::new(req);
         request.set_timeout(GRPC_CALL_TIMEOUT);
@@ -296,11 +331,14 @@ impl ObservabilityReporter {
                 }
             })?
             .into_inner();
+        let scheduler::HeartbeatResponse {
+            cpu_config_json: cluster_cpu_config_json,
+            request_cpu_config,
+            status_sync_token: returned_status_sync_token,
+        } = response;
 
-        *cpu_config_json = None;
-
-        if !response.cpu_config_json.is_empty() {
-            service.store_cluster_cpu_config(response.cpu_config_json);
+        if !cluster_cpu_config_json.is_empty() {
+            service.store_cluster_cpu_config(cluster_cpu_config_json);
             info!("received cluster cpu config intersection from scheduler");
         }
 
@@ -310,7 +348,7 @@ impl ObservabilityReporter {
             "observability heartbeat sent"
         );
 
-        Ok(())
+        Ok((request_cpu_config, returned_status_sync_token))
     }
 
     async fn recv_sandbox_event_batch(
@@ -380,8 +418,10 @@ impl ObservabilityReporter {
         snapshot: super::NodeSnapshot,
         now_ms: i64,
         p2p_endpoint: Option<&P2pEndpoint>,
+        status_sync_token: &str,
     ) -> scheduler::HeartbeatRequest {
         scheduler::HeartbeatRequest {
+            status_sync_token: status_sync_token.to_owned(),
             node_id: snapshot.node_id,
             cluster_id: snapshot.cluster_id.to_string(),
             service_instance_id: snapshot.service_instance_id,
@@ -395,7 +435,13 @@ impl ObservabilityReporter {
                 cpu_config_json: snapshot.machine_info.cpu_config_json.unwrap_or_default(),
             }),
             snapshot: Some(scheduler::NodeSnapshot {
-                status: scheduler::NodeStatus::Ready.into(),
+                status: if snapshot.draining {
+                    scheduler::NodeStatus::Lingering
+                } else {
+                    scheduler::NodeStatus::Ready
+                }
+                .into(),
+                status_changed_at_unix_ms: snapshot.status_changed_at.timestamp_millis(),
                 allocated_cpu: snapshot.metrics.allocated_cpu,
                 allocated_memory_bytes: snapshot.metrics.allocated_memory_bytes,
                 cpu_percent: snapshot.metrics.cpu_percent,
@@ -483,6 +529,46 @@ impl ObservabilityReporter {
 }
 
 impl ReporterConfig {
+    /// Returns (wait before retrying, backoff for the next failure).
+    fn heartbeat_retry_delays(
+        &self,
+        err: &anyhow::Error,
+        node_id: &str,
+        ever_succeeded: bool,
+        elapsed: Duration,
+        backoff: Duration,
+    ) -> (Duration, Duration) {
+        if err.is::<HeartbeatNodeNotConfigured>() {
+            // Discovery retries must not consume the normal backoff budget.
+            if !ever_succeeded && elapsed < INITIAL_DISCOVERY_GRACE {
+                debug!(
+                    node_id,
+                    scheduler_endpoint = %self.scheduler_endpoint,
+                    retry_after_secs = DISCOVERY_RETRY_INTERVAL.as_secs(),
+                    "waiting for scheduler to discover node"
+                );
+                return (DISCOVERY_RETRY_INTERVAL, backoff);
+            }
+            error!(
+                node_id,
+                scheduler_endpoint = %self.scheduler_endpoint,
+                retry_after_secs = backoff.as_secs(),
+                "scheduler rejected heartbeat: this node is not in the scheduler's \
+                 configured node list — check scheduler discovery and AENV_NODE_ID"
+            );
+        } else {
+            // Include the full error chain so transport failures retain their cause.
+            warn!(
+                error = %format_args!("{err:#}"),
+                retry_after_secs = backoff.as_secs(),
+                "observability heartbeat failed"
+            );
+        }
+
+        let next_backoff = cmp::min(backoff.saturating_mul(2), MAX_REPORT_BACKOFF);
+        (backoff, next_backoff)
+    }
+
     fn resolve(
         config: &ObservabilitySchedulerReportConfig,
         cluster_config: &ClusterConfig,
@@ -520,6 +606,53 @@ mod tests {
         ClusterConfig {
             scheduler_endpoint: endpoint.map(|s| s.to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn drain_transitions_wake_reporter_and_update_heartbeat() -> Result<()> {
+        use crate::identity::NodeIdentity;
+        use crate::orchestrator::{
+            FileBackedSandboxPersister, InMemoryMetadataStore, Orchestrator,
+        };
+        use crate::sandbox::SandboxFactory;
+
+        let tmp = tempfile::tempdir()?;
+        let orchestrator = Orchestrator::new(
+            InMemoryMetadataStore::new(),
+            SandboxFactory::new(),
+            FileBackedSandboxPersister::new_for_test(tmp.path().to_path_buf()),
+        )
+        .await?;
+        let service = ObservabilityService::new(
+            NodeIdentity::from_config(&Default::default()),
+            orchestrator,
+            None,
+            Default::default(),
+            None,
+        )
+        .await;
+        let mut changes = service.subscribe_draining();
+        for (draining, expected) in [
+            (true, scheduler::NodeStatus::Lingering),
+            (false, scheduler::NodeStatus::Ready),
+        ] {
+            service.set_draining(draining);
+            assert!(changes.has_changed()?);
+            let admission = *changes.borrow_and_update();
+            assert_eq!(admission.draining, draining);
+            service.set_draining(draining);
+            assert!(!changes.has_changed()?);
+            let snapshot = service.node_snapshot().await?;
+            let request = ObservabilityReporter::build_heartbeat_request(snapshot, 1, None, "sync");
+            assert_eq!(request.status_sync_token, "sync");
+            let reported = request.snapshot.unwrap();
+            assert_eq!(reported.status(), expected);
+            assert_eq!(
+                reported.status_changed_at_unix_ms,
+                admission.changed_at.timestamp_millis()
+            );
+        }
+        Ok(())
     }
 
     fn make_report_config(
@@ -571,6 +704,86 @@ mod tests {
         let cfg = make_report_config(Some(true), Some(0));
         let result = ReporterConfig::resolve(&cfg, &cluster).unwrap();
         assert_eq!(result.interval, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_host_cpu_config_resends_only_when_requested() {
+        let mut state = HostCpuConfigState::new(Some(r#"{"ht":true}"#.to_string()));
+        assert_eq!(state.payload(), Some(r#"{"ht":true}"#));
+        // A failed heartbeat never calls on_response, so the next attempt
+        // keeps sending the initial configuration.
+        assert_eq!(state.payload(), Some(r#"{"ht":true}"#));
+
+        assert!(!state.on_response(false));
+        assert_eq!(state.payload(), None);
+        assert_eq!(state.payload(), None);
+
+        assert!(!state.on_response(true));
+        assert_eq!(state.payload(), Some(r#"{"ht":true}"#));
+        assert!(!state.on_response(false));
+        assert_eq!(state.payload(), None);
+    }
+
+    #[test]
+    fn test_host_cpu_config_reports_missing_config_once() {
+        let mut state = HostCpuConfigState::new(None);
+        assert_eq!(state.payload(), None);
+        assert!(state.on_response(true));
+        assert!(!state.on_response(true));
+        assert_eq!(state.payload(), None);
+    }
+
+    #[test]
+    fn discovery_retries_quickly_until_grace_expires_then_backs_off() {
+        let config = ReporterConfig {
+            scheduler_endpoint: "http://scheduler:9090".into(),
+            interval: Duration::from_secs(5),
+        };
+        let err = anyhow::Error::new(HeartbeatNodeNotConfigured);
+        let mut backoff = config.interval;
+        for (elapsed, expected_wait, expected_backoff) in [
+            (0, 1, 5),
+            (5, 1, 5),
+            (29, 1, 5),
+            (30, 5, 10),
+            (35, 10, 20),
+            (45, 20, 40),
+            (65, 40, 60),
+            (125, 60, 60),
+        ] {
+            let (wait, next_backoff) = config.heartbeat_retry_delays(
+                &err,
+                "node",
+                false,
+                Duration::from_secs(elapsed),
+                backoff,
+            );
+            assert_eq!(wait, Duration::from_secs(expected_wait));
+            assert_eq!(next_backoff, Duration::from_secs(expected_backoff));
+            backoff = next_backoff;
+        }
+    }
+
+    #[test]
+    fn discovery_grace_excludes_registered_nodes_and_unrelated_errors() {
+        let config = ReporterConfig {
+            scheduler_endpoint: "http://scheduler:9090".into(),
+            interval: Duration::from_secs(5),
+        };
+        for (err, ever_succeeded) in [
+            (anyhow::Error::new(HeartbeatNodeNotConfigured), true),
+            (anyhow::anyhow!("heartbeat rpc failed"), false),
+        ] {
+            let (wait, next_backoff) = config.heartbeat_retry_delays(
+                &err,
+                "node",
+                ever_succeeded,
+                Duration::from_secs(2),
+                config.interval,
+            );
+            assert_eq!(wait, config.interval);
+            assert_eq!(next_backoff, config.interval * 2);
+        }
     }
 
     #[test]

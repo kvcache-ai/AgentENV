@@ -17,7 +17,11 @@ service Scheduler {
   rpc ForgetP2pArtifact(ForgetP2pArtifactRequest) returns (ForgetP2pArtifactResponse);
   rpc LookupP2pArtifact(LookupP2pArtifactRequest) returns (LookupP2pArtifactResponse);
   rpc GetNode(GetNodeRequest) returns (GetNodeResponse);
+  rpc SetNodeStatus(SetNodeStatusRequest) returns (SetNodeStatusResponse);
   rpc UnregisterNode(UnregisterNodeRequest) returns (UnregisterNodeResponse);
+  // Select a runtime for GET /internal/auth. The gateway sends the key
+  // directly to that runtime.
+  rpc GetAuthNode(GetAuthNodeRequest) returns (GetAuthNodeResponse);
 }
 
 message Node {
@@ -109,7 +113,7 @@ message DiskMetric {
 // NodeStatus describes the effective state of a node as derived by the
 // scheduler from its discovery state and heartbeat history.
 //
-//   active  + heartbeat OK      → READY        — accepts new sandboxes
+//   active  + heartbeat OK      → reported status, or LINGERING during a drain
 //   active  + no heartbeat      → CONNECTING    — discovered but not yet confirmed
 //   active  + heartbeat timeout → UNHEALTHY     — heartbeat lost
 //   lingering + heartbeat OK    → LINGERING     — terminating, draining existing work
@@ -146,6 +150,9 @@ message NodeSnapshot {
   uint32 paused_sandbox_count = 14;
   uint32 paused_allocated_cpu = 15;
   uint64 paused_allocated_memory_bytes = 16;
+  // Unix milliseconds when status last changed. Heartbeats report local
+  // admission. Scheduler observations include discovery and heartbeat health.
+  int64 status_changed_at_unix_ms = 17;
 }
 
 message P2pEndpoint {
@@ -175,10 +182,20 @@ message HeartbeatRequest {
   NodeSnapshot snapshot = 7;
   repeated string sandbox_ids = 8;
   P2pEndpoint p2p_endpoint = 9;
+  // Echo the last response token when sampling the next node status.
+  string status_sync_token = 10;
 }
 
 message HeartbeatResponse {
+  // One-shot cluster CPU configuration intersection for this node.
   string cpu_config_json = 1;
+  // Rotated after a status write so a report sampled before the write
+  // cannot undo it, even when the clocks on node and scheduler differ.
+  string status_sync_token = 2;
+  // Ask the node to include its host CPU configuration in the next heartbeat.
+  // Set when the scheduler has no configuration cached for this node, e.g. after
+  // a cold scheduler restart or when a node joins the cluster with no config.
+  bool request_cpu_config = 3;
 }
 
 enum SandboxEventType {
@@ -270,9 +287,26 @@ message GetNodeResponse {
   ObservedNode node = 1;
 }
 
+message SetNodeStatusRequest {
+  string node_id = 1;
+  string cluster_id = 2;
+  // Only READY and LINGERING are writable.
+  NodeStatus status = 3;
+}
+
+message SetNodeStatusResponse {}
+
 message UnregisterNodeRequest {
   string node_id = 1;
   string service_instance_id = 2;
 }
 
 message UnregisterNodeResponse {}
+
+message GetAuthNodeRequest {}
+
+message GetAuthNodeResponse {
+  // Prefer an active node. When none is available, a draining node with
+  // a fresh heartbeat can still authenticate callers.
+  Node node = 1;
+}

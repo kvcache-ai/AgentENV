@@ -1710,6 +1710,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn slow_create_waits_for_daemon_confirmation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let socket = root.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let client = UblkDaemonClient::new_for_test(socket);
+        let request_client = Arc::clone(&client);
+        let mut create = tokio::spawn(async move {
+            request_client
+                .create_overlaybd(Path::new("image"), Path::new("global"))
+                .await
+        });
+        let (mut stream, _) = listener.accept().await?;
+        assert!(matches!(
+            recv_message::<DaemonRequest>(&mut stream).await?,
+            Some(DaemonRequest::CreateOverlaybd { .. })
+        ));
+
+        let delay = SLOW_REQUEST_WARNING_AFTER + DEFAULT_TIMEOUT;
+        assert!(tokio::time::timeout(delay, &mut create).await.is_err());
+        assert!(registry(&client).is_empty());
+        send_message(
+            &mut stream,
+            &DaemonResponse::DeviceCreated {
+                dev_id: 42,
+                device_path: "/dev/ublkb42".into(),
+            },
+        )
+        .await?;
+        assert_eq!(create.await??, (42, PathBuf::from("/dev/ublkb42")));
+        assert_eq!(registry(&client)[0].dev_id, 42);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shutdown_waits_for_slow_recovery_then_retries_a_lost_request() -> Result<()> {
         let root = tempfile::tempdir()?;
         let socket = root.path().join("daemon.sock");

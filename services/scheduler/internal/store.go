@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"iter"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +21,7 @@ type BindingStore interface {
 type ArtifactStore interface {
 	Record(clusterID string, backend string, key string, nodeID string)
 	Forget(clusterID string, backend string, key string, nodeID string)
-	Lookup(clusterID string, backend string, key string) []string
+	Lookup(clusterID string, backend string, key string) iter.Seq[string]
 	ForgetNode(nodeID string)
 }
 
@@ -161,22 +162,20 @@ type artifactIndexKey struct {
 }
 
 type InMemoryArtifactStore struct {
-	mu              sync.RWMutex
-	entries         map[artifactIndexKey]map[string]struct{}
-	nodeKeys        map[string]map[artifactIndexKey]struct{}
-	lru             *lru.Cache[artifactIndexKey, struct{}]
-	lookupNodeLimit int
+	mu       sync.RWMutex
+	entries  map[artifactIndexKey]map[string]struct{}
+	nodeKeys map[string]map[artifactIndexKey]struct{}
+	lru      *lru.Cache[artifactIndexKey, struct{}]
 }
 
-func NewInMemoryArtifactStore(capacity int, lookupNodeLimit int) *InMemoryArtifactStore {
+func NewInMemoryArtifactStore(capacity int) *InMemoryArtifactStore {
 	if capacity <= 0 {
 		capacity = defaultArtifactStoreCapacity
 	}
 
 	store := &InMemoryArtifactStore{
-		entries:         make(map[artifactIndexKey]map[string]struct{}),
-		nodeKeys:        make(map[string]map[artifactIndexKey]struct{}),
-		lookupNodeLimit: lookupNodeLimit,
+		entries:  make(map[artifactIndexKey]map[string]struct{}),
+		nodeKeys: make(map[string]map[artifactIndexKey]struct{}),
 	}
 	cache, err := lru.NewWithEvict(capacity, store.evictLocked)
 	if err != nil {
@@ -220,33 +219,26 @@ func (s *InMemoryArtifactStore) Forget(clusterID string, backend string, key str
 	s.forgetLocked(indexKey, nodeID)
 }
 
-func (s *InMemoryArtifactStore) Lookup(clusterID string, backend string, key string) []string {
+func (s *InMemoryArtifactStore) Lookup(clusterID string, backend string, key string) iter.Seq[string] {
 	indexKey, ok := normalizeArtifactIndexKey(clusterID, backend, key)
-	if !ok {
-		return nil
-	}
+	return func(yield func(string) bool) {
+		if !ok {
+			return
+		}
 
-	s.mu.RLock()
-	nodes := s.entries[indexKey]
-	if len(nodes) == 0 {
-		s.mu.RUnlock()
-		return nil
-	}
-	s.lru.Get(indexKey)
-	resultCapacity := len(nodes)
-	if s.lookupNodeLimit > 0 && s.lookupNodeLimit < resultCapacity {
-		resultCapacity = s.lookupNodeLimit
-	}
-	result := make([]string, 0, resultCapacity)
-	for nodeID := range nodes {
-		result = append(result, nodeID)
-		if s.lookupNodeLimit > 0 && len(result) >= s.lookupNodeLimit {
-			break
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		nodes := s.entries[indexKey]
+		if len(nodes) == 0 {
+			return
+		}
+		s.lru.Get(indexKey)
+		for nodeID := range nodes {
+			if !yield(nodeID) {
+				return
+			}
 		}
 	}
-	s.mu.RUnlock()
-
-	return result
 }
 
 func (s *InMemoryArtifactStore) ForgetNode(nodeID string) {

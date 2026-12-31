@@ -5,7 +5,7 @@
 //! cleared capture, in which case one capture is skipped and the next dirty
 //! capture resumes CLEAR.
 
-use firecracker_client::models::DirtyMemoryRanges;
+use crate::sandbox::memory_snapshot::DirtyMemoryRanges;
 
 pub(super) const DEFAULT_CLEAR_DIRTY_PAGES_MAX_OVERLAP_RATIO: f64 = 0.75;
 
@@ -82,16 +82,15 @@ impl ClearPolicy {
 }
 
 fn dirty_page_ranges(dirty: &DirtyMemoryRanges) -> impl Iterator<Item = (u64, u64)> + '_ {
-    let page_size = u64::try_from(dirty.page_size)
-        .ok()
+    let page_size = Some(dirty.page_size)
         .filter(|&size| size > 0)
         .unwrap_or(PAGE_SIZE_BYTES);
     dirty.ranges.iter().filter_map(move |range| {
-        if range.image_offset < 0 || range.length <= 0 {
+        if range.length == 0 {
             return None;
         }
-        let start = (range.image_offset as u64) / page_size;
-        let pages = (range.length as u64).div_ceil(page_size);
+        let start = range.image_offset / page_size;
+        let pages = range.length.div_ceil(page_size);
         let end = start.checked_add(pages)?;
         (start < end).then_some((start, end))
     })
@@ -147,18 +146,18 @@ fn set_range(bitmap: &mut Vec<u64>, start: u64, end: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use firecracker_client::models::DirtyMemoryRange;
+    use crate::sandbox::memory_snapshot::DirtyMemoryRange;
 
     fn ranges(page_ranges: &[(u64, u64)]) -> DirtyMemoryRanges {
         DirtyMemoryRanges {
-            page_size: PAGE_SIZE_BYTES as i32,
-            memory_size: 1024 * PAGE_SIZE_BYTES as i64,
+            page_size: PAGE_SIZE_BYTES,
+            memory_size: 1024 * PAGE_SIZE_BYTES,
             ranges: page_ranges
                 .iter()
                 .map(|&(start, count)| DirtyMemoryRange {
                     base_host_virt_addr: 0,
-                    image_offset: (start * PAGE_SIZE_BYTES) as i64,
-                    length: (count * PAGE_SIZE_BYTES) as i64,
+                    image_offset: start * PAGE_SIZE_BYTES,
+                    length: count * PAGE_SIZE_BYTES,
                 })
                 .collect(),
         }

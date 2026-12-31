@@ -1,9 +1,12 @@
 mod access;
 mod backend;
+mod config;
 pub(crate) mod custom_extension;
 mod envd;
 mod extra_drive;
+mod factory;
 mod firecracker;
+mod guest_metadata;
 mod guest_volumes;
 pub(crate) mod logs;
 mod memory_snapshot;
@@ -13,7 +16,11 @@ pub(crate) mod mock;
 mod network;
 mod overlaybd_snapshot;
 mod process;
+mod process_vm_reader;
+mod qemu;
+mod resources;
 mod runtime_versions;
+pub(crate) mod startup_pack;
 mod tools_image;
 mod ublk;
 
@@ -26,7 +33,7 @@ pub(crate) use custom_extension::{
 pub use crate::types::RuntimeArtifactSet;
 use crate::types::{ImageConfigs, SandboxId};
 
-pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND};
+pub use crate::snapshot::{SnapshotRuntimeManifest, FIRECRACKER_BACKEND, QEMU_BACKEND};
 pub use crate::types::{
     normalize_mount_path, normalize_mount_path_for_drive, validate_drive_id, validate_mount_path,
     validate_sub_path, ExtraDrive, ExtraDriveKind,
@@ -38,12 +45,15 @@ pub use backend::{
     SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxForkSpecs,
     SandboxRuntimeInfo,
 };
+pub use config::SandboxCommonConfig;
 pub use envd::EnvdApi;
+pub use factory::SandboxFactory;
 pub use firecracker::{
     FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool, FirecrackerRuntimePolicy,
     FirecrackerSandbox, FirecrackerSandboxConfig, FirecrackerSandboxFactory,
     FirecrackerSnapshotConfig,
 };
+pub use guest_metadata::GuestMetadata;
 pub use logs::SandboxLogEntry;
 pub use metrics::SandboxMetric;
 pub(crate) use network::{prepare_runtime as prepare_network_runtime, NetworkManager};
@@ -52,12 +62,40 @@ pub use network::{
     ALL_INTERNET_TRAFFIC_CIDR,
 };
 pub use process::{Executor, ProcessHandle, ProcessOpts, ProcessOutput};
+pub use qemu::{
+    prepare_disk as prepare_qemu_disk, PreparedDisk, QemuPausedState, QemuSandboxFactory,
+    UnsupportedDisk,
+};
 pub use runtime_versions::probe_runtime_versions;
 pub(crate) use tools_image::resolve_tools_image;
 pub use ublk::{OverlaybdConfig, UblkDaemonConfig, UblkDeviceManager};
 
+/// VMM that runs a sandbox, chosen per cold start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxBackendKind {
+    #[default]
+    Firecracker,
+    Qemu,
+}
+
+impl SandboxBackendKind {
+    /// The backend that restores `snapshot`: the VMM which captured it.
+    pub fn of_snapshot(
+        snapshot: &crate::snapshot::SnapshotRecord<std::sync::Arc<crate::snapshot::SnapshotHandle>>,
+    ) -> Self {
+        if snapshot.manifest.runtime_manifest().backend == QEMU_BACKEND {
+            Self::Qemu
+        } else {
+            Self::Firecracker
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FreshSandboxBuildSpec {
+    pub backend: SandboxBackendKind,
+    pub guest_os: crate::types::GuestOs,
     pub layers: Option<crate::layer::LayerChain>,
     pub image_config_path: PathBuf,
     pub context: crate::snapshot::CommandContext,
@@ -74,6 +112,8 @@ pub struct FreshSandboxBuildSpec {
 pub struct SandboxLaunchConfig {
     /// Stable sandbox identity
     pub sandbox_id: SandboxId,
+    /// Team that owns the sandbox, reported to custom extension hooks.
+    pub team_id: crate::types::TeamId,
     /// Snapshot/template identity
     pub snapshot_id: String,
     /// One-off environment variable overrides to apply on top of snapshot defaults.
@@ -103,6 +143,7 @@ impl SandboxLaunchConfig {
     pub(crate) fn new(sandbox_id: SandboxId, snapshot_id: impl Into<String>) -> Self {
         Self {
             sandbox_id,
+            team_id: crate::types::TeamId::default(),
             snapshot_id: snapshot_id.into(),
             env_vars: None,
             network: None,
@@ -113,6 +154,11 @@ impl SandboxLaunchConfig {
             user_metadata: None,
             envd_access_token: None,
         }
+    }
+
+    pub(crate) fn with_team(mut self, team_id: crate::types::TeamId) -> Self {
+        self.team_id = team_id;
+        self
     }
 
     pub(crate) fn with_image_configs(mut self, image_configs: &ImageConfigs) -> Self {

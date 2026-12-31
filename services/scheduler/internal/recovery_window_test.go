@@ -151,11 +151,18 @@ func TestScheduleZeroFreshObservationsReturnsUnavailable(t *testing.T) {
 	if _, err := svc.Schedule(context.Background(), request); status.Code(err) != codes.Unavailable {
 		t.Fatalf("sandbox-agnostic schedule accepted a node awaiting its first report: %v", err)
 	}
+	auth := &schedulerv1.GetAuthNodeRequest{}
+	if _, err := svc.GetAuthNode(context.Background(), auth); status.Code(err) != codes.Unavailable {
+		t.Fatalf("GetAuthNode accepted a node awaiting its first report: %v", err)
+	}
 	if _, err := svc.Heartbeat(context.Background(), heartbeatFor("node-a", "inst-a")); err != nil {
 		t.Fatalf("heartbeat failed: %v", err)
 	}
 	if resp, err := svc.Schedule(context.Background(), request); err != nil || resp.GetNode().GetNodeId() != "node-a" {
 		t.Fatalf("sandbox-agnostic schedule did not select the reporting node: %v, %v", resp, err)
+	}
+	if resp, err := svc.GetAuthNode(context.Background(), auth); err != nil || resp.GetNode().GetNodeId() != "node-a" {
+		t.Fatalf("GetAuthNode did not select the reporting node: %v, %v", resp, err)
 	}
 }
 

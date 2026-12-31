@@ -52,6 +52,94 @@ func registerObservedNodeForTest(t *testing.T, service *Service, nodeID string, 
 	}
 }
 
+func TestHeartbeatResponseRequestsCpuConfigUntilNodeReportsIt(t *testing.T) {
+	cfg, _ := leftAndRightCpuConfigs()
+	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, defaultObservedReportTTL)
+	service := NewService(
+		zap.NewNop(),
+		registry,
+		NewStrategy("round_robin"),
+		NewInMemoryBindingStore(defaultObservedReportTTL),
+	)
+
+	resp, err := service.Heartbeat(context.Background(), &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+	})
+	if err != nil {
+		t.Fatalf("cold heartbeat failed: %v", err)
+	}
+	if !resp.GetRequestCpuConfig() || resp.GetCpuConfigJson() != "" {
+		t.Fatalf("cold heartbeat response: request=%v cpuConfig=%q", resp.GetRequestCpuConfig(), resp.GetCpuConfigJson())
+	}
+
+	resp, err = service.Heartbeat(context.Background(), &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cfg},
+	})
+	if err != nil {
+		t.Fatalf("config heartbeat failed: %v", err)
+	}
+	if resp.GetRequestCpuConfig() || resp.GetCpuConfigJson() == "" {
+		t.Fatalf("config heartbeat response: request=%v cpuConfig=%q", resp.GetRequestCpuConfig(), resp.GetCpuConfigJson())
+	}
+}
+
+func TestHeartbeatAfterSnapshotPullRequestsHostCpuConfig(t *testing.T) {
+	cfgA, cfgB := leftAndRightCpuConfigs()
+	stale := intersectionOfAll(t, cfgA, cfgB)
+	registry := NewAtomicNodeRegistry(
+		[]Node{{ID: "node-a", Endpoint: "http://node-a"}}, defaultObservedReportTTL)
+	service := NewService(
+		zap.NewNop(),
+		registry,
+		NewStrategy("round_robin"),
+		NewInMemoryBindingStore(defaultObservedReportTTL),
+	)
+	pull := &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: stale},
+	}
+	now := time.Unix(200, 0)
+	resp, err := service.ingestNodeReport(pull, now.Add(-time.Second), now)
+	if err != nil {
+		t.Fatalf("pull ingest failed: %v", err)
+	}
+	if resp.GetRequestCpuConfig() || resp.GetCpuConfigJson() != "" {
+		t.Fatalf("pull response: request=%v cpuConfig=%q", resp.GetRequestCpuConfig(), resp.GetCpuConfigJson())
+	}
+
+	resp, err = service.Heartbeat(context.Background(), &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+	})
+	if err != nil {
+		t.Fatalf("heartbeat after pull failed: %v", err)
+	}
+	if !resp.GetRequestCpuConfig() || resp.GetCpuConfigJson() != stale {
+		t.Fatalf("heartbeat after pull: request=%v cpuConfig=%q, want request=true and %q", resp.GetRequestCpuConfig(), resp.GetCpuConfigJson(), stale)
+	}
+
+	resp, err = service.Heartbeat(context.Background(), &schedulerv1.HeartbeatRequest{
+		NodeId:            "node-a",
+		ClusterId:         "cluster-1",
+		ServiceInstanceId: "svc-a",
+		MachineInfo:       &schedulerv1.MachineInfo{CpuConfigJson: cfgA},
+	})
+	if err != nil {
+		t.Fatalf("host config heartbeat failed: %v", err)
+	}
+	if resp.GetRequestCpuConfig() || resp.GetCpuConfigJson() != cfgA {
+		t.Fatalf("host config heartbeat: request=%v cpuConfig=%q, want false and %q", resp.GetRequestCpuConfig(), resp.GetCpuConfigJson(), cfgA)
+	}
+}
+
 func TestLookupNodeReturnsRecordedAssignment(t *testing.T) {
 	registry := NewAtomicNodeRegistry([]Node{{ID: "node-a", Endpoint: "http://node-a"}}, defaultObservedReportTTL)
 	service := NewService(
@@ -75,6 +163,53 @@ func TestLookupNodeReturnsRecordedAssignment(t *testing.T) {
 	}
 	if got := resp.GetNode().GetNodeId(); got != "node-a" {
 		t.Fatalf("expected node-a, got %s", got)
+	}
+}
+
+func TestListObservedNodesOmitsCPUConfigOnlyFromList(t *testing.T) {
+	registry := NewAtomicNodeRegistry([]Node{
+		{ID: "node-a", Endpoint: "http://node-a"},
+		{ID: "node-b", Endpoint: "http://node-b"},
+	}, defaultObservedReportTTL)
+	service := NewService(zap.NewNop(), registry, NewStrategy("round_robin"), NewInMemoryBindingStore(defaultObservedReportTTL))
+	left, right := leftAndRightCpuConfigs()
+	ctx := t.Context()
+	_, err := service.Heartbeat(ctx, &schedulerv1.HeartbeatRequest{
+		NodeId: "node-a", ClusterId: "cluster-1", ServiceInstanceId: "svc-a",
+		MachineInfo: &schedulerv1.MachineInfo{CpuModelName: "test CPU", CpuConfigJson: left},
+		Snapshot:    &schedulerv1.NodeSnapshot{CpuCount: 8},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerObservedNodeForTest(t, service, "node-b", "svc-b") // No machine info yet.
+
+	list, err := service.ListObservedNodes(ctx, &schedulerv1.ListObservedNodesRequest{ClusterId: "cluster-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Nodes) != 2 {
+		t.Fatalf("got %d nodes, want 2", len(list.Nodes))
+	}
+	for _, node := range list.Nodes {
+		if node.GetMachineInfo().GetCpuConfigJson() != "" {
+			t.Errorf("list includes CPU configuration for %s", node.NodeId)
+		}
+		if node.NodeId == "node-a" && (node.GetMachineInfo().GetCpuModelName() != "test CPU" || node.GetSnapshot().GetCpuCount() != 8) {
+			t.Error("list lost CPU model or capacity")
+		}
+	}
+
+	detail, err := service.GetNode(ctx, &schedulerv1.GetNodeRequest{NodeId: "node-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.GetNode().GetMachineInfo().GetCpuConfigJson() != left {
+		t.Fatal("listing changed the stored host CPU configuration")
+	}
+	got := heartbeatWithConfig(t, registry, "node-b", "cluster-1", "svc-b", right)
+	if want := intersectionOfAll(t, left, right); got != want {
+		t.Fatalf("heartbeat after listing returned %q, want %q", got, want)
 	}
 }
 
@@ -363,6 +498,55 @@ func TestHeartbeatRebuildsSandboxBindings(t *testing.T) {
 			t.Fatalf("lookup %s returned node %q, want %q", sandboxID, got, "node-a")
 		}
 	}
+}
+
+func TestHeartbeatDrainAndDiscoveryDrainAreIndependent(t *testing.T) {
+	ctx := context.Background()
+	nodes := []Node{{ID: "node-a", Endpoint: "http://node-a"}}
+	registry := NewAtomicNodeRegistry(nodes, defaultObservedReportTTL)
+	service := NewService(zap.NewNop(), registry, NewStrategy("round_robin"), NewInMemoryBindingStore(defaultObservedReportTTL))
+	report := func(state schedulerv1.NodeStatus) {
+		t.Helper()
+		_, err := service.Heartbeat(ctx, &schedulerv1.HeartbeatRequest{
+			NodeId: "node-a", ServiceInstanceId: "svc-a", SandboxIds: []string{"existing"},
+			Snapshot: &schedulerv1.NodeSnapshot{Status: state},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want schedulerv1.NodeStatus) {
+		t.Helper()
+		node, err := service.GetNode(ctx, &schedulerv1.GetNodeRequest{NodeId: "node-a"})
+		if err != nil || node.GetNode().GetSnapshot().GetStatus() != want {
+			t.Fatalf("GetNode = %v, %v, want %v", node, err, want)
+		}
+		existing, err := service.LookupNode(ctx, &schedulerv1.LookupNodeRequest{SandboxId: "existing"})
+		if err != nil || existing.GetNode().GetNodeId() != "node-a" {
+			t.Fatalf("existing sandbox lost its binding: %v, %v", existing, err)
+		}
+		for _, agnostic := range []bool{false, true} {
+			resp, err := service.Schedule(ctx, &schedulerv1.ScheduleRequest{SandboxAgnostic: agnostic})
+			if want == schedulerv1.NodeStatus_NODE_STATUS_LINGERING {
+				if status.Code(err) != codes.Unavailable {
+					t.Fatalf("scheduled while draining (agnostic=%t): %v, %v", agnostic, resp, err)
+				}
+			} else if err != nil || resp.GetNode().GetNodeId() != "node-a" {
+				t.Fatalf("schedule after drain (agnostic=%t): %v, %v", agnostic, resp, err)
+			}
+		}
+	}
+
+	report(schedulerv1.NodeStatus_NODE_STATUS_LINGERING)
+	registry.Set(nodes, nil)
+	check(schedulerv1.NodeStatus_NODE_STATUS_LINGERING)
+	report(schedulerv1.NodeStatus_NODE_STATUS_READY)
+	check(schedulerv1.NodeStatus_NODE_STATUS_READY)
+	registry.Set(nil, nodes)
+	report(schedulerv1.NodeStatus_NODE_STATUS_READY)
+	check(schedulerv1.NodeStatus_NODE_STATUS_LINGERING)
+	registry.Set(nodes, nil)
+	check(schedulerv1.NodeStatus_NODE_STATUS_READY)
 }
 
 func TestHeartbeatRemovesBindingsMissingFromRoster(t *testing.T) {

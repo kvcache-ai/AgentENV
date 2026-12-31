@@ -93,6 +93,8 @@ func schedulerRPCLabel(fullMethod string) string {
 	switch fullMethod[strings.LastIndex(fullMethod, "/")+1:] {
 	case "Schedule":
 		return "Schedule"
+	case "GetAuthNode":
+		return "GetAuthNode"
 	case "ListNodes":
 		return "ListNodes"
 	case "LookupNode":
@@ -107,6 +109,8 @@ func schedulerRPCLabel(fullMethod string) string {
 		return "ReportSandboxEvent"
 	case "GetNode":
 		return "GetNode"
+	case "SetNodeStatus":
+		return "SetNodeStatus"
 	case "UnregisterNode":
 		return "UnregisterNode"
 	default:

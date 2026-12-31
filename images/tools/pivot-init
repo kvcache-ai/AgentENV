@@ -168,6 +168,15 @@ $BB mkdir -p /var/run /tmp /var/log/agentenv/envd /run/sv/envd/log
 # arbitrary user images get working DNS without needing a distro-specific unit.
 generate_resolv_conf
 
+# Set RLIMIT_NOFILE before runsv so envd restarts and the user init inherit it.
+# Use systemd's default hard limit and the server's 64K soft target.
+if [ "$(ulimit -Hn)" -lt 524288 ]; then
+    ulimit -Hn 524288 || echo "AGENTENV PIVOT INIT WARN: failed to raise hard RLIMIT_NOFILE" >&2
+fi
+if [ "$(ulimit -Sn)" -lt 65536 ]; then
+    ulimit -Sn 65536 || echo "AGENTENV PIVOT INIT WARN: failed to raise soft RLIMIT_NOFILE" >&2
+fi
+
 # Supervise envd under runsv so that crashes, OOM-kills, and accidental
 # SIGKILLs from inside the guest trigger an automatic restart. runsv enforces
 # a 1-second minimum between restarts to prevent tight crash loops.
@@ -178,6 +187,9 @@ generate_resolv_conf
 $BB cat > /run/sv/envd/run << 'RUNSV_EOF'
 #!/agentenv/bin/busybox sh
 exec 2>>/var/log/agentenv/envd.stderr.log  # append across restarts; unbounded but VM-ephemeral
+if [ -n "$AGENTENV_PAYLOAD_CGROUP" ]; then
+    exec /agentenv/envd -cgroup-root "/sys/fs/cgroup$AGENTENV_PAYLOAD_CGROUP"
+fi
 exec /agentenv/envd
 RUNSV_EOF
 $BB chmod 0755 /run/sv/envd/run
@@ -207,4 +219,9 @@ done
 
 [ -n "$USER_INIT_PATH" ] || die "no executable init found in user image"
 
+# Move PID 1 only after detaching runsv.
+if [ -n "$AGENTENV_PAYLOAD_CGROUP" ]; then
+    echo "$$" > "/sys/fs/cgroup$AGENTENV_PAYLOAD_CGROUP/init/cgroup.procs" \
+        || echo "AGENTENV PIVOT INIT WARN: failed to assign user init to its cgroup" >&2
+fi
 exec "$USER_INIT_PATH"

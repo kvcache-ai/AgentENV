@@ -17,7 +17,7 @@ use crate::snapshot::{
     CommandContext, SnapshotAlias, SnapshotHandle, SnapshotId, SnapshotPlacement, SnapshotRecord,
     SnapshotRuntimeVersions, StartupCommand,
 };
-use crate::types::{ImageConfigs, SandboxId, SandboxResources};
+use crate::types::{ImageConfigs, SandboxId, SandboxResources, TeamId};
 use crate::virtualization::VirtualizationMode;
 
 #[derive(Clone, Debug)]
@@ -64,19 +64,21 @@ impl std::fmt::Debug for BuildOutput {
     }
 }
 
-pub(super) fn execute(plan: &BuildPlan) -> Result<BuildOutput> {
+/// Runs the build in a sandbox that reports `owner` as its team.
+pub(super) fn execute(plan: &BuildPlan, owner: TeamId) -> Result<BuildOutput> {
     match &plan.base {
         BuildBase::Rootfs {
             launch_rootfs_path,
             image_configs,
-        } => build_from_rootfs(plan, launch_rootfs_path, image_configs),
-        BuildBase::Snapshot { base_snapshot } => build_from_snapshot(plan, base_snapshot),
+        } => build_from_rootfs(plan, owner, launch_rootfs_path, image_configs),
+        BuildBase::Snapshot { base_snapshot } => build_from_snapshot(plan, owner, base_snapshot),
     }
 }
 
 #[tracing::instrument(skip(plan, launch_rootfs_path, image_configs))]
 fn build_from_rootfs(
     plan: &BuildPlan,
+    owner: TeamId,
     launch_rootfs_path: &Path,
     image_configs: &ImageConfigs,
 ) -> Result<BuildOutput> {
@@ -101,12 +103,13 @@ fn build_from_rootfs(
     config.vcpu_count = plan.resources.cpu_count;
     config.mem_size_mib = plan.resources.memory_mib;
     config.common.cpu_config_json = plan.cpu_config_json.clone();
-    config.common.env_vars = (!plan.initial_context.env_vars.is_empty())
+    config.common.sandbox.env_vars = (!plan.initial_context.env_vars.is_empty())
         .then_some(plan.initial_context.env_vars.clone());
-    config.common.default_user = plan.initial_context.user.clone();
-    config.common.default_workdir = Some(plan.initial_context.workdir.clone());
+    config.common.sandbox.default_user = plan.initial_context.user.clone();
+    config.common.sandbox.default_workdir = Some(plan.initial_context.workdir.clone());
     let image_configs = image_configs.clone();
     let launch_config = SandboxLaunchConfig::new(sandbox_id, plan.build_snapshot_id.to_string())
+        .with_team(owner)
         .with_image_configs(&image_configs);
     config = config.apply_launch_config(&launch_config);
 
@@ -123,12 +126,14 @@ fn build_from_rootfs(
 #[tracing::instrument(skip(plan, base_snapshot), fields(base_snapshot_id = %base_snapshot.id))]
 fn build_from_snapshot(
     plan: &BuildPlan,
+    owner: TeamId,
     base_snapshot: &SnapshotRecord<Arc<SnapshotHandle>>,
 ) -> Result<BuildOutput> {
     let base_snapshot = base_snapshot.clone();
     let sandbox_id = SandboxId::new();
     let image_configs = base_snapshot.config.image_configs.clone();
     let launch_config = SandboxLaunchConfig::new(sandbox_id, plan.build_snapshot_id.to_string())
+        .with_team(owner)
         .with_image_configs(&image_configs);
     let tools_drive_version = base_snapshot
         .config

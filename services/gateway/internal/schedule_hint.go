@@ -3,22 +3,24 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
-	"strings"
 
 	schedulerv1 "agentenv/services/api/proto"
 )
 
+var errScheduleHintBodyTooLarge = errors.New("request body exceeds scheduling hint size limit")
+
 // buildScheduleHint inspects the incoming request and restores any body it
 // reads. Scheduling hints are advisory; request validation remains downstream.
-func buildScheduleHint(r *http.Request) (*schedulerv1.ScheduleRequestHint, error) {
+func buildScheduleHint(r *http.Request, maxBodyBytes int64, rejectOversized bool) (*schedulerv1.ScheduleRequestHint, error) {
 	if r.Method != http.MethodPost {
 		return nil, nil
 	}
-	switch strings.TrimRight(r.URL.Path, "/") {
+	switch r.URL.Path {
 	case "/sandboxes-cold":
-		body, err := captureRequestBody(r)
+		body, err := captureRequestBody(r, maxBodyBytes, rejectOversized)
 		if err != nil {
 			return nil, err
 		}
@@ -28,7 +30,7 @@ func buildScheduleHint(r *http.Request) (*schedulerv1.ScheduleRequestHint, error
 			},
 		}, nil
 	case "/sandboxes", "/v2/sandboxes":
-		body, err := captureRequestBody(r)
+		body, err := captureRequestBody(r, maxBodyBytes, rejectOversized)
 		if err != nil {
 			return nil, err
 		}
@@ -42,32 +44,28 @@ func buildScheduleHint(r *http.Request) (*schedulerv1.ScheduleRequestHint, error
 	}
 }
 
-// maxHintBodyBytes bounds how much of a request body the gateway buffers in
-// memory while extracting a scheduling hint. Sandbox creation bodies are
-// small, so anything larger is assumed not worth inspecting. Keeping a bound
-// here matters because hint extraction runs before upstream authentication;
-// without it an unauthenticated client could force the gateway to buffer an
-// arbitrarily large body.
-const maxHintBodyBytes = 64 * 1024
-
-// captureRequestBody buffers up to maxHintBodyBytes of the request body so a
+// captureRequestBody buffers up to maxBodyBytes of the request body so a
 // scheduling hint can be extracted, then restores r.Body so the full body
 // remains available for the upstream request. If the body exceeds the budget,
 // the buffered prefix is stitched back in front of the unread remainder (no
-// full buffering) and a nil body is returned so hint extraction is skipped.
-func captureRequestBody(r *http.Request) ([]byte, error) {
+// full buffering). Oversized bodies return an error when rejectOversized is
+// set; otherwise a nil body is returned so hint extraction is skipped.
+func captureRequestBody(r *http.Request, maxBodyBytes int64, rejectOversized bool) ([]byte, error) {
 	if r.Body == nil || r.Body == http.NoBody {
 		return nil, nil
 	}
 	orig := r.Body
-	buf, err := io.ReadAll(io.LimitReader(orig, maxHintBodyBytes+1))
+	buf, err := io.ReadAll(io.LimitReader(orig, maxBodyBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(buf)) > maxHintBodyBytes {
+	if int64(len(buf)) > maxBodyBytes {
 		// Too large to inspect: restore the full stream without buffering the
 		// remainder and skip hint extraction.
 		r.Body = &prefixedBody{Reader: io.MultiReader(bytes.NewReader(buf), orig), closer: orig}
+		if rejectOversized {
+			return nil, errScheduleHintBodyTooLarge
+		}
 		return nil, nil
 	}
 	_ = orig.Close()

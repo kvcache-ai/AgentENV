@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod auth;
 pub mod build;
 pub mod codex;
@@ -10,6 +11,7 @@ pub mod exec;
 pub mod list;
 pub mod pause;
 pub mod pull;
+mod remote_path;
 pub mod resume;
 pub mod snapshot;
 pub mod start;

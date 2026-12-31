@@ -27,6 +27,7 @@ struct PendingAttachedDrive {
 
 /// Resolves attached drive declarations into `ResolvedAttachedDrive` values ready for sandbox launch.
 pub(super) async fn resolve_attached_drives(
+    team: crate::types::TeamId,
     drives: &[models::AttachedDrive],
     image_resolver: &ImageResolver,
 ) -> Result<Vec<ResolvedAttachedDrive>, ApiError> {
@@ -88,7 +89,7 @@ pub(super) async fn resolve_attached_drives(
 
     let resolved_images = futures::future::try_join_all(pending.iter().map(|drive| async move {
         image_resolver
-            .resolve(&drive.image)
+            .resolve(team, &drive.image)
             .await
             .map(|resolved| {
                 (
@@ -217,6 +218,7 @@ mod tests {
         let resolver = test_resolver(&temp);
 
         let err = resolve_attached_drives(
+            crate::types::DEFAULT_TEAM_ID,
             &[drive(
                 "data",
                 models::AttachedDriveSource::new("".to_string()),
@@ -239,6 +241,7 @@ mod tests {
         // duplicate_id and duplicate_mount checks fire in the first-pass loop,
         // before image resolution, so a placeholder image ref is sufficient.
         let duplicate_id = resolve_attached_drives(
+            crate::types::DEFAULT_TEAM_ID,
             &[
                 drive("data", source_image("img"), None, None),
                 drive("data", source_image("img"), None, Some("/mnt/other")),
@@ -252,6 +255,7 @@ mod tests {
             .contains("duplicate attached drive driveID"));
 
         let duplicate_mount = resolve_attached_drives(
+            crate::types::DEFAULT_TEAM_ID,
             &[
                 drive("data", source_image("img"), None, Some("/mnt/shared")),
                 drive("logs", source_image("img"), None, Some("/mnt/shared")),
@@ -266,6 +270,7 @@ mod tests {
 
         // mount_path validation fires before source validation.
         let invalid_mount = resolve_attached_drives(
+            crate::types::DEFAULT_TEAM_ID,
             &[drive("data", source_image("img"), None, Some("/proc/data"))],
             &resolver,
         )
@@ -294,6 +299,7 @@ mod tests {
 
         for (input, needle) in cases {
             let err = resolve_attached_drives(
+                crate::types::DEFAULT_TEAM_ID,
                 &[drive_with_sub_path(
                     "data",
                     source_image("img"),
@@ -340,6 +346,7 @@ mod tests {
 
         for disk_size_mb in [0, 512, 1536] {
             let err = resolve_attached_drives(
+                crate::types::DEFAULT_TEAM_ID,
                 &[drive_with_sub_path_and_disk_size(
                     "data",
                     source_image("img"),

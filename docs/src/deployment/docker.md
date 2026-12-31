@@ -27,14 +27,22 @@ curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/do
 git clone https://github.com/kvcache-ai/AgentENV.git
 cd AgentENV
 sudo bash scripts/docker-setup.sh
-docker build -f deploy/docker/Dockerfile.agentenv -t aenv:latest .
+docker build --build-arg AENV_GIT_COMMIT="$(git rev-parse --short HEAD)" \
+  -f deploy/docker/Dockerfile.agentenv -t aenv:latest .
 ```
+
+The Docker context excludes `.git`, so pass the source commit at build time
+for `GET /nodes` to report it. Without that argument the image reports
+`unknown`; setting the variable at runtime does not change the binary.
+`make deploy-build`, `make deploy-up`, and `make k8s-build` supply the commit
+automatically from a Git checkout.
 
 To use a regional apt mirror for both build and runtime stages, pass a base URL
 that contains `debian`, `debian-security`, and `ubuntu` mirror paths:
 
 ```bash
 docker build \
+  --build-arg AENV_GIT_COMMIT="$(git rev-parse --short HEAD)" \
   --build-arg APT_MIRROR_BASE=https://mirrors.example.com \
   -f deploy/docker/Dockerfile.agentenv \
   -t aenv:latest .
@@ -54,7 +62,7 @@ docker run --rm -it \
   ghcr.io/kvcache-ai/aenv-server:latest   # or aenv:latest if built from source
 ```
 
-The `--privileged` flag is required for Firecracker's network namespace operations (veth pairs, iptables). The server auto-downloads runtime assets on first start and is accessible at `http://127.0.0.1:8000` once ready.
+The `--privileged` flag is required for Firecracker's network namespace operations (veth pairs, iptables). The runtime image pre-bakes assets into `/opt/aenv/deps`, selected by `AENV_DEPS_PATH`; startup downloads any missing dependencies. The server is accessible at `http://127.0.0.1:8000` once ready.
 
 On normal startup, the server generates the API key inside the container at
 `/workspace/env/secrets/api-key`. Read it while the container is running with:

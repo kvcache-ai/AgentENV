@@ -36,7 +36,7 @@ type snapshotPlacement struct {
 // Classify explicit snapshot control-plane routes before considering sandbox
 // routing headers. Decode after splitting so escaped slashes stay in the reference.
 func snapshotRequestOperation(r *http.Request) (snapshotOperation, string) {
-	parts := strings.Split(strings.Trim(requestEscapedPath(r), "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(requestEscapedPath(r), "/"), "/")
 	for index, raw := range parts {
 		segment, err := url.PathUnescape(raw)
 		if err != nil {
@@ -163,7 +163,8 @@ func (s *Server) lookupSnapshotPlacement(
 	if err != nil {
 		return nil, unavailableSnapshotPlacement(fmt.Errorf("build snapshot placement request: %w", err))
 	}
-	for _, name := range []string{headerAPIKey, "Authorization"} {
+	// The runtime resolves the snapshot as the team these headers name.
+	for _, name := range []string{headerAPIKey, headerAdminToken, headerTeamID, "Authorization"} {
 		for _, value := range incoming.Header.Values(name) {
 			req.Header.Add(name, value)
 		}

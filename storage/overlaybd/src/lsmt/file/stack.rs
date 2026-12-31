@@ -1,9 +1,9 @@
+use super::format;
 use super::helper::*;
 use super::readonly::LSMTReadOnlyFile;
 use super::readwrite::LSMTFile;
 use super::types::*;
 use anyhow::{anyhow, ensure, Context, Result};
-use futures_util::stream::{self, StreamExt};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::io::virtual_file::VirtualFile;
 use crate::lsmt::index::ReadOnlyIndex;
+use crate::lsmt::LayerDataSource;
 
 pub async fn create_file_rw(args: LayerInfo) -> Result<LSMTFile> {
     LSMTFile::create_with_metadata(
@@ -36,12 +37,6 @@ pub async fn open_file_ro(file: Arc<dyn VirtualFile>) -> Result<LSMTReadOnlyFile
     LSMTReadOnlyFile::open(file).await
 }
 
-/// Open multiple sealed lower layers provided in bottom-to-top order.
-///
-/// The input slice must be ordered from the oldest/base layer to the newest
-/// lower (the direct parent of the writable upper). The returned
-/// [`LSMTReadOnlyFile`] normalizes this into its internal top-to-bottom layer
-/// order before merging indexes.
 fn validate_open_files_ro_inputs(files: &[Arc<dyn VirtualFile>]) -> Result<()> {
     ensure!(!files.is_empty(), "empty file list");
     ensure!(
@@ -53,107 +48,13 @@ fn validate_open_files_ro_inputs(files: &[Arc<dyn VirtualFile>]) -> Result<()> {
     Ok(())
 }
 
-async fn merge_readonly_indexes(
-    files: &[Arc<dyn VirtualFile>],
-    metadata: &[ReadOnlyLayerMetadata],
-) -> Result<Arc<ReadOnlyIndex>> {
-    ensure!(
-        files.len() == metadata.len(),
-        "readonly files/metadata length mismatch"
-    );
-
-    // `buffer_unordered` returns a stream whose `Future` implementation the
-    // compiler cannot prove is `Send`, even though every input is `Send`.
-    // This is a known rustc limitation with async closures that capture
-    // non-`Send` intermediate state inside the generated state machine.
-    // See: https://users.rust-lang.org/t/implementation-of-trait-is-not-general-enough-when-used-inside-tokio-spawn/122490/4
-    //
-    // `AlwaysSend` is safe to use here: `s` was constructed entirely from
-    // `Send` types, so the wrapper does not introduce any actual unsafety —
-    // it only silences a spurious compiler error.
-    let s = stream::iter(
-        files
-            .iter()
-            .cloned()
-            .zip(metadata.iter().cloned())
-            .enumerate(),
-    )
-    .map(|(layer_index, (file, metadata))| async move {
-        let index_size = usize::try_from(metadata.index_size)
-            .context("readonly layer index size does not fit usize");
-        let result = match index_size {
-            Ok(index_size) => load_index_and_reset_tags(&file, metadata.index_offset, index_size)
-                .await
-                .map(ReadOnlyIndex::new),
-            Err(err) => Err(err),
-        };
-        (layer_index, result)
-    })
-    .buffer_unordered(files.len().min(PARALLEL_LOAD_INDEX))
-    .collect::<Vec<_>>();
-    let results = storage_util::AlwaysSend::new(s).await;
-
-    let mut ordered: Vec<Option<ReadOnlyIndex>> =
-        std::iter::repeat_with(|| None).take(files.len()).collect();
-    for (layer_index, result) in results {
-        ordered[layer_index] =
-            Some(result.context(format!("failed to load readonly layer {layer_index} index"))?);
-    }
-
-    let mut ro_indexes = Vec::with_capacity(files.len());
-    for (layer_index, index) in ordered.into_iter().enumerate() {
-        ro_indexes.push(index.context(format!(
-            "parallel readonly index load returned missing layer slot {layer_index}"
-        ))?);
-    }
-    ro_indexes.reverse();
-
-    let refs: Vec<&ReadOnlyIndex> = ro_indexes.iter().collect();
-    Ok(Arc::new(ReadOnlyIndex::merge(&refs)))
-}
-
-fn build_readonly_stack_from_merged(
-    files: &[Arc<dyn VirtualFile>],
-    metadata: &[ReadOnlyLayerMetadata],
-    merged: Arc<ReadOnlyIndex>,
-) -> Result<LSMTReadOnlyFile> {
-    ensure!(
-        files.len() == metadata.len(),
-        "readonly files/metadata length mismatch"
-    );
-
-    let mut virtual_size = 0u64;
-    for layer in metadata {
-        if layer.virtual_size > 0 {
-            virtual_size = layer.virtual_size;
-        }
-    }
-
-    let mut ro_layers: Vec<Arc<dyn VirtualFile>> = files.to_vec();
-    let mut uuids: Vec<Uuid> = metadata.iter().map(|layer| layer.uuid).collect();
-    let mut layer_metadata = metadata.to_vec();
-    // ReadOnlyIndex::merge tags layers top-to-bottom (tag 0 is newest), while
-    // open_files_ro receives layers bottom-to-top. Keep the cached artifact hit
-    // path on the same tag-to-layer invariant as the merge path.
-    ro_layers.reverse();
-    uuids.reverse();
-    layer_metadata.reverse();
-
-    Ok(LSMTReadOnlyFile::from_merged_layers(
-        ro_layers,
-        merged,
-        virtual_size,
-        uuids,
-        layer_metadata,
-        LSMTFileType::ReadOnly,
-    ))
-}
-
+/// Open a read-only stack, oldest to newest, optionally omitting ancestors. Layers may mix
+/// formats (native sealed LSMT, QCOW2); see `format::open_stack` for checks.
+/// The caller supplies each QCOW2 parent by position, not by backing filename.
 pub async fn open_files_ro(files: &[Arc<dyn VirtualFile>]) -> Result<LSMTReadOnlyFile> {
     validate_open_files_ro_inputs(files)?;
-    let metadata = load_readonly_layers_metadata(files).await?;
-    let merged = merge_readonly_indexes(files, &metadata).await?;
-    build_readonly_stack_from_merged(files, &metadata, merged)
+    let probed = format::probe_layers(files).await?;
+    format::open_stack(files, &probed).await
 }
 
 pub async fn open_files_ro_with_premerged_cache(
@@ -171,15 +72,14 @@ pub async fn open_files_ro_with_premerged_cache(
         return open_files_ro(files).await;
     }
 
-    let metadata = load_readonly_layers_metadata(files).await?;
-    let Some(key) = PremergedIndexCacheKey::from_metadata(&metadata) else {
-        let merged = merge_readonly_indexes(files, &metadata).await?;
-        return build_readonly_stack_from_merged(files, &metadata, merged);
+    let probed = format::probe_layers(files).await?;
+    let Some(key) = format::premerged_cache_key(&probed) else {
+        return format::open_stack(files, &probed).await;
     };
 
     if policy.read {
         if let Some(merged) = try_read_premerged_index_artifact(&cache_dir, &key).await {
-            return build_readonly_stack_from_merged(files, &metadata, merged);
+            return Ok(format::build_stack(files, &probed, merged));
         }
     }
 
@@ -188,14 +88,14 @@ pub async fn open_files_ro_with_premerged_cache(
 
     if policy.read {
         if let Some(merged) = try_read_premerged_index_artifact(&cache_dir, &key).await {
-            let result = build_readonly_stack_from_merged(files, &metadata, merged);
+            let result = Ok(format::build_stack(files, &probed, merged));
             drop(guard);
             release_premerged_index_lock(&key.digest_hex, &lock).await;
             return result;
         }
     }
 
-    let merged = match merge_readonly_indexes(files, &metadata).await {
+    let merged = match format::open_stack(files, &probed).await {
         Ok(merged) => merged,
         Err(err) => {
             drop(guard);
@@ -208,18 +108,17 @@ pub async fn open_files_ro_with_premerged_cache(
         spawn_premerged_index_artifact_write(
             cache_dir.clone(),
             key.clone(),
-            merged.clone(),
+            merged.index_view().context("missing merged index")?,
             policy.max_dir_bytes,
             lock.clone(),
             guard,
         );
-        return build_readonly_stack_from_merged(files, &metadata, merged);
+        return Ok(merged);
     }
 
-    let result = build_readonly_stack_from_merged(files, &metadata, merged);
     drop(guard);
     release_premerged_index_lock(&key.digest_hex, &lock).await;
-    result
+    Ok(merged)
 }
 
 /// Write the merged index of `stack` to the premerged index cache in the
@@ -262,34 +161,16 @@ pub async fn merge_files_ro(
     lower.flatten(args).await
 }
 
-async fn verify_layer_order(
-    layers: &[Arc<dyn VirtualFile>],
-    uuids: &[Uuid],
-    start_layer: usize,
-) -> Result<()> {
-    ensure!(
-        layers.len() == uuids.len(),
-        "layers and uuids size mismatch"
-    );
-    if start_layer >= layers.len() {
-        return Ok(());
-    }
-
-    let mut parent_uuid: Option<Uuid> = None;
-    for i in start_layer..layers.len() {
-        if let Some(expected) = parent_uuid {
+fn verify_layer_order(layers: &[NativeLayerMetadata], start_layer: usize) -> Result<()> {
+    for (i, pair) in layers.windows(2).enumerate().skip(start_layer) {
+        if let Some(expected) = pair[0].parent_uuid {
             ensure!(
-                uuids[i] == expected,
-                "parent uuid mismatch at layer {i}: got {}, expected {}",
-                uuids[i],
+                pair[1].uuid == expected,
+                "parent uuid mismatch at layer {}: got {}, expected {}",
+                i + 1,
+                pair[1].uuid,
                 expected
             );
-        }
-
-        if i + 1 < layers.len() {
-            let size = layers[i].size().await?;
-            let ht = verify_ht(&layers[i], false, size).await?;
-            parent_uuid = parse_uuid_field(&ht.parent_uuid);
         }
     }
     Ok(())
@@ -304,7 +185,8 @@ pub async fn stack_files(
     check_order: bool,
 ) -> Result<LSMTFile> {
     if check_order {
-        verify_layer_order(&lower_layers.layers, &lower_layers.uuids, 1).await?;
+        // Mixed stacks already checked native parent links at open time.
+        verify_layer_order(&lower_layers.metadata, 1)?;
     }
     let lower_index = lower_layers
         .index_view
@@ -338,15 +220,12 @@ pub async fn stack_files(
 }
 
 pub async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex> {
-    let file_size = file.size().await?;
-    let trailer = verify_ht(&file, true, file_size).await?;
-    let mappings = load_index_and_reset_tags(
-        &file,
-        trailer.index_offset.get(),
-        trailer.index_size.get() as usize,
-    )
-    .await?;
-    Ok(ReadOnlyIndex::new(mappings))
+    let layer = format::load_layer(&file).await?;
+    ensure!(
+        matches!(layer.data_source, LayerDataSource::Direct(_)),
+        "compressed QCOW2 requires open_file_ro for decoded offsets"
+    );
+    Ok(layer.index)
 }
 
 pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> i32 {

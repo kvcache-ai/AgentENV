@@ -9,14 +9,9 @@ mod config;
 mod connector;
 mod factory;
 mod instance;
-mod memory_snapshot;
-mod mmds;
 mod pool;
-mod process_vm_reader;
-mod resources;
 mod sandbox;
 mod socket;
-mod startup_pack;
 
 pub use config::{
     FirecrackerCommonConfig, FirecrackerRuntimePolicy, FirecrackerSandboxConfig,

@@ -9,16 +9,16 @@ use nix::unistd::Pid;
 use overlaybd::virtual_file::{BlockingRead, VirtualFile};
 
 /// Reads memory from a remote process using `process_vm_readv`.
-pub(super) struct ProcessVmReader {
+pub(crate) struct ProcessVmReader {
     pid: Pid,
 }
 
 impl ProcessVmReader {
-    pub(super) fn new(pid: Pid) -> Self {
+    pub(crate) fn new(pid: Pid) -> Self {
         Self { pid }
     }
 
-    pub(super) fn read_exact_remote(&self, remote_addr: u64, dst: &mut [u8]) -> Result<()> {
+    pub(crate) fn read_exact_remote(&self, remote_addr: u64, dst: &mut [u8]) -> Result<()> {
         let base = usize::try_from(remote_addr)
             .with_context(|| format!("remote address {remote_addr:#x} does not fit usize"))?;
         self.read_exact_remote_vectored(
@@ -30,7 +30,7 @@ impl ProcessVmReader {
         )
     }
 
-    pub(super) fn read_exact_remote_vectored(
+    pub(crate) fn read_exact_remote_vectored(
         &self,
         mut remote_iovs: &mut [RemoteIoVec],
         mut remaining: &mut [u8],

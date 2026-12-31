@@ -1,4 +1,5 @@
 use crate::common;
+use agentenv::snapshot::mock::wait_for_startup_recording;
 use agentenv::types::SandboxId;
 
 use std::collections::HashMap;
@@ -59,8 +60,8 @@ async fn numeric_image_users_preserve_identity_after_start_and_resume() -> Resul
         let mut config = common::default_sandbox_config()?;
         config.vcpu_count = 2;
         config.mem_size_mib = 512;
-        config.common.default_user = Some(identity.to_owned());
-        config.common.default_workdir = Some("/tmp".to_owned());
+        config.common.sandbox.default_user = Some(identity.to_owned());
+        config.common.sandbox.default_workdir = Some("/tmp".to_owned());
         let common_config = config.common.clone();
         let mut sandbox = FirecrackerSandbox::new(config, agentenv::types::SandboxId::new(), None)?;
         sandbox.start().await?;
@@ -74,6 +75,7 @@ async fn numeric_image_users_preserve_identity_after_start_and_resume() -> Resul
                     )
                     .await?;
                 sandbox.stop().await?;
+                wait_for_startup_recording(&snapshot).await?;
                 sandbox = FirecrackerSandbox::from_snapshot_files(
                     snapshot,
                     common_config.clone(),

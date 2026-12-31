@@ -6,6 +6,7 @@ pub mod layer;
 pub mod resource;
 pub mod sandbox;
 pub mod snapshot;
+pub mod team;
 pub mod volume;
 
 macro_rules! impl_str_enum {
@@ -35,13 +36,19 @@ pub use image::{
 };
 pub use layer::{ExternalLayer, LayerRef, ManagedLayerRef};
 pub use resource::ResourceKind;
-pub use sandbox::{CustomExtensionParams, SandboxResources, VirtualizationMode};
+pub use sandbox::{CustomExtensionParams, GuestOs, SandboxResources, VirtualizationMode};
 pub use snapshot::{
     layer_path, posix_layer_path, posix_snapshot_dir, rootfs_snapshot_image_tag, snapshot_dir,
     CommandContext, CommittedAttachedDrive, MemoryStartupPackInfo, PersistedDiskImagePublication,
     SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor, SnapshotListFilter,
     SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource,
     SnapshotSourceKind, SnapshotVolume, StartupCommand, FIRECRACKER_BACKEND, LAYERS_DIR,
+    QEMU_BACKEND,
+};
+pub use team::{
+    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, Scope, TeamBan, TeamId, TeamLimits,
+    TeamLimitsUpdate, TeamRecord, TeamRef, TeamSlug, TeamUpdate, DEFAULT_TEAM_ID,
+    DEFAULT_TEAM_SLUG,
 };
 pub use volume::{
     is_valid_volume_component, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,

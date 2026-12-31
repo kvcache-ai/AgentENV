@@ -1,4 +1,5 @@
 use crate::common;
+use agentenv::snapshot::mock::wait_for_startup_recording;
 use agentenv::snapshot::SnapshotPlacement;
 use agentenv::types::SandboxId;
 
@@ -10,8 +11,8 @@ async fn overlaybd_ublk_lifecycle() -> Result<()> {
     common::setup().await;
     let config = common::default_sandbox_config()?;
     let mut invalid_config = config.clone();
-    invalid_config.common.rootfs_virtual_size = Some(1);
-    invalid_config.common.rootfs_allow_shrink = false;
+    invalid_config.common.sandbox.rootfs_virtual_size = Some(1);
+    invalid_config.common.sandbox.rootfs_allow_shrink = false;
     let mut rejected = FirecrackerSandbox::new(invalid_config, SandboxId::new(), None)?;
     let rejected_workspace = rejected.work_rootfs_path().parent().unwrap().to_path_buf();
     let error = rejected
@@ -79,5 +80,5 @@ async fn overlaybd_ublk_lifecycle() -> Result<()> {
     );
 
     resumed.stop().await?;
-    Ok(())
+    wait_for_startup_recording(snapshot).await
 }

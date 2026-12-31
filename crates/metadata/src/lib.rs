@@ -11,6 +11,7 @@ mod layers;
 mod pins;
 mod server;
 mod snapshots;
+mod teams;
 pub mod transport;
 mod volumes;
 
@@ -18,5 +19,5 @@ pub use db::{migrations::MigrationStatus, DatabaseConfig};
 pub use error::{MetaError, MetaResult};
 pub use gc::{GcReport, GcStorage};
 pub use server::MetaServer;
-pub use snapshots::{SnapshotEntry, SnapshotState};
+pub use snapshots::{SnapshotEntry, SnapshotState, TemplateEntry};
 pub use transport::MetaClient;
