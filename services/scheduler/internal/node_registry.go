@@ -30,8 +30,8 @@ type NodeRegistry interface {
 	// locked step, so a heartbeat landing mid-ingest always wins. applied is
 	// false when the report was stale and nothing was ingested (#341 review,
 	// guozy18). The wire timestamp stays millisecond-truncated; freshness is
-	// arbitrated on a full-precision ingest time kept alongside the record.
-	// deliverIntersection must be false for pulls: their response is
+	// arbitrated on the full-precision report capture time kept alongside the
+	// record. deliverIntersection must be false for pulls: their response is
 	// discarded, so marking the one-shot CPU intersection as delivered
 	// would starve the node's next real heartbeat (#341 review,
 	// yingdi-shan). isHeartbeat distinguishes a real heartbeat from a
@@ -71,8 +71,8 @@ type observedNodeRecord struct {
 	// Start of the effective status, including discovery overrides. Expiry
 	// is derived from the heartbeat deadline without mutating on reads.
 	statusChangedAtMs int64
-	// lastReportAt is the full-precision time this record was ingested.
-	// LastSeenUnixMs on the proto stays millisecond-truncated for wire
+	// lastReportAt is the full-precision capture time of the latest applied
+	// report. LastSeenUnixMs on the proto stays millisecond-truncated for wire
 	// compatibility, so pull-vs-heartbeat freshness is arbitrated here
 	// instead (#341 review, guozy18).
 	lastReportAt time.Time
@@ -287,7 +287,7 @@ func (r *AtomicNodeRegistry) SetWithLabels(active, lingering []Node, nodeLabels 
 func (r *AtomicNodeRegistry) Heartbeat(req *schedulerv1.HeartbeatRequest, now time.Time) (Node, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	node, cpuConfigJSON, _, err := r.heartbeatLocked(req, now, true, true)
+	node, cpuConfigJSON, _, err := r.heartbeatLocked(req, now, now, true, true)
 	return node, cpuConfigJSON, err
 }
 
@@ -295,19 +295,19 @@ func (r *AtomicNodeRegistry) Ingest(req *schedulerv1.HeartbeatRequest, fetchedAt
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if rec, ok := r.observed[req.GetNodeId()]; ok && rec.lastReportAt.After(fetchedAt) {
-		// Stale pull: the node already reported something captured after
+		// Stale report: the node already reported something captured after
 		// this data. Leave the newer observation untouched; the caller must
 		// skip the roster reconcile too.
 		return Node{}, "", false, false, nil
 	}
-	node, cpuConfigJSON, requestCPUConfig, err := r.heartbeatLocked(req, now, deliverIntersection, isHeartbeat)
+	node, cpuConfigJSON, requestCPUConfig, err := r.heartbeatLocked(req, fetchedAt, now, deliverIntersection, isHeartbeat)
 	if err != nil {
 		return Node{}, "", false, false, err
 	}
 	return node, cpuConfigJSON, requestCPUConfig, true, nil
 }
 
-func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, now time.Time, deliverIntersection bool, isHeartbeat bool) (Node, string, bool, error) {
+func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, reportAt time.Time, now time.Time, deliverIntersection bool, isHeartbeat bool) (Node, string, bool, error) {
 	nowMs := now.UTC().UnixMilli()
 
 	machineInfo := cloneMachineInfo(req.GetMachineInfo())
@@ -355,7 +355,7 @@ func (r *AtomicNodeRegistry) heartbeatLocked(req *schedulerv1.HeartbeatRequest, 
 		},
 		p2pEndpoint:           cloneP2PEndpoint(req.GetP2PEndpoint()),
 		reportTTL:             r.observedTTL,
-		lastReportAt:          now,
+		lastReportAt:          reportAt,
 		hostCPUConfigReceived: hostCPUConfigReceived,
 	}
 	snapshot := record.node.Snapshot
