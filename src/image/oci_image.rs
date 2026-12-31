@@ -53,6 +53,8 @@ use uuid::{Builder, Uuid};
 use super::buildkit::{BuildkitContent, MAX_IMAGE_BYTES};
 use super::cache::ConversionHold;
 use super::commit_index::sanitize_filename_component;
+use super::reference::registry_host_of;
+use super::registry_client::RegistryClient;
 use super::{ImageError, ImageResult};
 use crate::digest;
 use overlaybd::layer::LayerFile;
@@ -313,33 +315,58 @@ impl LayerConversionKey {
 }
 
 pub(crate) async fn fetch_oci_manifest(
+    registry: Option<&RegistryClient>,
     regctl_binary: &Path,
     image_ref: &str,
     host_arch: &str,
     registry_config: Option<&Path>,
 ) -> ImageResult<FetchedManifest> {
-    ensure_regctl_binary(regctl_binary)?;
     let oci_arch = host_arch_to_oci(host_arch)?;
+    // A request that brings its own credentials stays with `regctl`.
+    let registry = registry.filter(|_| registry_config.is_none());
 
-    fetch_manifest(regctl_binary, image_ref, oci_arch, "linux", registry_config).await
+    fetch_manifest(
+        registry,
+        regctl_binary,
+        image_ref,
+        oci_arch,
+        "linux",
+        registry_config,
+    )
+    .await
 }
 
 /// Fetch the image config blob by `config_digest` and parse runtime metadata
 /// out of it. The blob is verified against the digest after download.
 pub(crate) async fn fetch_oci_image_config_metadata(
+    registry: Option<&RegistryClient>,
     regctl_binary: &Path,
     image_ref: &str,
     config_digest: &str,
     registry_config: Option<&Path>,
 ) -> ImageResult<ImageResolutionMetadata> {
-    let repository = image_ref_repository(image_ref)?;
-    let output = run_regctl(
-        regctl_binary,
-        &["blob", "get", repository.as_str(), config_digest],
-        registry_config,
-    )
-    .await?;
-    let bytes = output.stdout;
+    // A request that brings its own credentials stays with `regctl`.
+    let from_client = match registry.filter(|_| registry_config.is_none()) {
+        Some(registry) => registry.blob(image_ref, config_digest).await,
+        None => None,
+    };
+    let bytes = match from_client {
+        Some(bytes) => {
+            count_registry_request("config", "client", image_ref);
+            bytes
+        }
+        None => {
+            let repository = image_ref_repository(image_ref)?;
+            let output = run_regctl(
+                regctl_binary,
+                &["blob", "get", repository.as_str(), config_digest],
+                registry_config,
+            )
+            .await?;
+            count_registry_request("config", "regctl", image_ref);
+            output.stdout
+        }
+    };
     verify_blob_digest(config_digest, &bytes)
         .with_context(|| format!("verify image config blob for {image_ref}"))?;
     let raw = std::str::from_utf8(&bytes)
@@ -1021,6 +1048,7 @@ async fn layer_blob_is_ready(path: &Path, expected_size: u64) -> Result<bool> {
 /// matching sub-manifest via a digest-qualified reference and inspects it
 /// again; `MAX_INDEX_RESOLUTION_DEPTH` caps pathological nesting.
 async fn fetch_manifest(
+    registry: Option<&RegistryClient>,
     regctl_binary: &Path,
     image_ref: &str,
     arch: &str,
@@ -1029,17 +1057,8 @@ async fn fetch_manifest(
 ) -> ImageResult<FetchedManifest> {
     let mut current_ref = image_ref.to_string();
     for _ in 0..MAX_INDEX_RESOLUTION_DEPTH {
-        let output = run_regctl(
-            regctl_binary,
-            &["manifest", "get", "--format", "raw-body", &current_ref],
-            registry_config,
-        )
-        .await?;
-        let raw = String::from_utf8(output.stdout).with_context(|| {
-            format!("regctl manifest get output is not UTF-8 for {current_ref}")
-        })?;
-        let value: serde_json::Value = serde_json::from_str(&raw)
-            .with_context(|| format!("parse manifest JSON for {current_ref}"))?;
+        let (raw, value) =
+            manifest_json(registry, regctl_binary, &current_ref, registry_config).await?;
 
         let media_type = value.get("mediaType").and_then(|v| v.as_str());
         let has_index_manifests = value.get("manifests").and_then(|v| v.as_array()).is_some();
@@ -1080,6 +1099,46 @@ async fn fetch_manifest(
         "OCI manifest index nesting exceeded maximum depth of {MAX_INDEX_RESOLUTION_DEPTH} \
          while resolving {image_ref}"
     )))
+}
+
+/// The manifest or index that `image_ref` names, as text and as JSON. The
+/// registry client answers when it can; `regctl` answers every other lookup.
+async fn manifest_json(
+    registry: Option<&RegistryClient>,
+    regctl_binary: &Path,
+    image_ref: &str,
+    registry_config: Option<&Path>,
+) -> ImageResult<(String, serde_json::Value)> {
+    if let Some(registry) = registry {
+        if let Some(answer) = registry.manifest(image_ref).await {
+            count_registry_request("manifest", "client", image_ref);
+            return Ok(answer);
+        }
+    }
+    let output = run_regctl(
+        regctl_binary,
+        &["manifest", "get", "--format", "raw-body", image_ref],
+        registry_config,
+    )
+    .await?;
+    count_registry_request("manifest", "regctl", image_ref);
+    let raw = String::from_utf8(output.stdout)
+        .with_context(|| format!("regctl manifest get output is not UTF-8 for {image_ref}"))?;
+    let value = serde_json::from_str(&raw)
+        .with_context(|| format!("parse manifest JSON for {image_ref}"))?;
+    Ok((raw, value))
+}
+
+/// Counts one answered registry request for `image_ref` by what was asked
+/// for and by which path answered.
+fn count_registry_request(kind: &'static str, via: &'static str, image_ref: &str) {
+    metrics::counter!(
+        "agentenv_image_registry_requests_total",
+        "kind" => kind,
+        "via" => via,
+        "registry" => registry_host_of(image_ref).unwrap_or("unknown").to_string(),
+    )
+    .increment(1);
 }
 
 // ---- regctl ----
@@ -1618,7 +1677,7 @@ fn is_standard_tar_media_type(media_type: &str) -> bool {
 /// The registry host is translated for wire-level use: `docker.io` and
 /// `index.docker.io` both map to `registry-1.docker.io`. Shortnames
 /// (references without a recognizable host segment) are rejected.
-fn parse_image_ref(image_ref: &str) -> Result<(String, String)> {
+pub(super) fn parse_image_ref(image_ref: &str) -> Result<(String, String)> {
     let (host_part, rest) = image_ref
         .split_once('/')
         .with_context(|| format!("image reference must include a registry host: {image_ref}"))?;
@@ -3202,5 +3261,25 @@ echo ok
                 .unwrap(),
             "registry.internal:5000/team/app@sha256:new",
         );
+    }
+
+    #[test]
+    fn a_registry_request_is_counted_by_kind_path_and_registry() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            count_registry_request("manifest", "client", "registry.example/team/app:v1");
+            count_registry_request("manifest", "regctl", "registry.example/team/app:v1");
+            count_registry_request("manifest", "regctl", "registry.example/team/app:v2");
+
+            let counted = recorder.handle().render();
+            let series = |via: &str, count: u8| {
+                format!(
+                    "agentenv_image_registry_requests_total\
+                     {{kind=\"manifest\",via=\"{via}\",registry=\"registry.example\"}} {count}"
+                )
+            };
+            assert!(counted.contains(&series("client", 1)), "{counted}");
+            assert!(counted.contains(&series("regctl", 2)), "{counted}");
+        });
     }
 }

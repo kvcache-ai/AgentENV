@@ -12,6 +12,7 @@ use super::cache::ImageCacheService;
 use super::oci_image::{self, RegistryAuth, ResolvedImage};
 use super::published::{PublishedImageStore, PulledPublication};
 use super::reference::{image_ref_candidates, pulled_image_tag, registry_host_of};
+use super::registry_client::RegistryClient;
 use super::{ImageError, ImageResolutionMetadata, ImageResult, IMAGE_TAG_PREFIX};
 use crate::cfg::AppConfig;
 use crate::image::oci_image::ImageFormat;
@@ -65,6 +66,7 @@ pub struct ImageResolver {
     overlaybd_convert_global_config: PathBuf,
     overlaybd_oci_converter_id: String,
     regctl_binary: PathBuf,
+    registry: Option<Arc<RegistryClient>>,
     default_image: String,
     search_registries: Vec<String>,
     allowed_registries: Option<Vec<String>>,
@@ -90,6 +92,9 @@ impl ImageResolver {
             overlaybd_convert_global_config: config.resolved_overlaybd_convert_global_config_path(),
             overlaybd_oci_converter_id: config.resolved_overlaybd_oci_converter_id(),
             regctl_binary: config.resolved_regctl_binary(),
+            // A unit test names registries that do not exist, so it gets a
+            // client only when it sets one.
+            registry: (!cfg!(test)).then(RegistryClient::shared),
             default_image: config.image.resolver.default_image.clone(),
             search_registries: config.image.resolver.search_registries.clone(),
             allowed_registries: config.image.resolver.allowed_registries.clone(),
@@ -172,10 +177,17 @@ impl ImageResolver {
         // System dependencies use their configured release source, independently
         // of the admission policy and conversion settings for user images.
         let arch = detect_arch()?;
-        let mut fetched =
-            oci_image::fetch_oci_manifest(&self.regctl_binary, image_ref, &arch, None).await?;
+        let mut fetched = oci_image::fetch_oci_manifest(
+            self.registry.as_deref(),
+            &self.regctl_binary,
+            image_ref,
+            &arch,
+            None,
+        )
+        .await?;
         if fetched.format() != ImageFormat::OverlaybdNative {
             let metadata = oci_image::fetch_oci_image_config_metadata(
+                self.registry.as_deref(),
                 &self.regctl_binary,
                 &fetched.selected_image_ref,
                 fetched.config_digest(),
@@ -428,9 +440,14 @@ impl ImageResolver {
             // stage. Once a manifest is fetched, any later failure is fatal and
             // aborts the whole resolve.
             let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "manifest_fetch");
-            let fetched =
-                oci_image::fetch_oci_manifest(&self.regctl_binary, &candidate, &arch, config_path)
-                    .await;
+            let fetched = oci_image::fetch_oci_manifest(
+                self.registry.as_deref(),
+                &self.regctl_binary,
+                &candidate,
+                &arch,
+                config_path,
+            )
+            .await;
             metric.finish(&fetched);
             let fetched = match fetched {
                 Ok(fetched) => fetched,
@@ -510,6 +527,7 @@ impl ImageResolver {
         ) && fetched.format() != ImageFormat::OverlaybdNative
         {
             match try_resolve_overlaybd_referrer(
+                self.registry.as_deref(),
                 &self.regctl_binary,
                 &source_image_ref,
                 arch,
@@ -625,6 +643,7 @@ impl ImageResolver {
         } else {
             let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "config_fetch");
             let image_config_metadata = oci_image::fetch_oci_image_config_metadata(
+                self.registry.as_deref(),
                 &self.regctl_binary,
                 &source_image_ref,
                 &source_config_digest,
@@ -712,6 +731,7 @@ fn should_try_overlaybd_referrers(image_ref: &str, prefixes: &[String]) -> bool 
 }
 
 async fn try_resolve_overlaybd_referrer(
+    registry: Option<&RegistryClient>,
     regctl_binary: &std::path::Path,
     subject_ref: &str,
     arch: &str,
@@ -724,10 +744,15 @@ async fn try_resolve_overlaybd_referrer(
     };
     let referrer_ref = oci_image::image_ref_with_digest(subject_ref, &referrer_digest)
         .with_context(|| format!("build overlaybd referrer reference for {subject_ref}"))?;
-    let referrer =
-        oci_image::fetch_oci_manifest(regctl_binary, &referrer_ref, arch, registry_config)
-            .await
-            .with_context(|| format!("fetch overlaybd referrer manifest for {referrer_ref}"))?;
+    let referrer = oci_image::fetch_oci_manifest(
+        registry,
+        regctl_binary,
+        &referrer_ref,
+        arch,
+        registry_config,
+    )
+    .await
+    .with_context(|| format!("fetch overlaybd referrer manifest for {referrer_ref}"))?;
     if referrer.format() != ImageFormat::OverlaybdNative {
         bail!(
             "OCI referrer {referrer_ref} advertised artifactType {artifact_type} but its manifest is not overlaybd-native"
@@ -2012,6 +2037,183 @@ mod tests {
         assert!(!resolver.publishes_pulled(&ghcr));
         resolver.publish_pulled_images = false;
         assert!(!resolver.publishes_pulled(&docker));
+        Ok(())
+    }
+
+    const IMAGE_CONFIG: &str = r#"{"config":{"Cmd":["/bin/true"]}}"#;
+
+    /// An OverlayBD-native manifest: resolving it needs no layer download.
+    fn overlaybd_manifest(layer: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": crate::digest::sha256_digest(IMAGE_CONFIG.as_bytes()),
+                "size": IMAGE_CONFIG.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.containerd.overlaybd.image.layer.v1.zfile",
+                "digest": crate::digest::sha256_digest(layer.as_bytes()),
+                "size": 4096,
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// A registry client without a login on the node.
+    #[cfg(unix)]
+    fn registry_client() -> Arc<RegistryClient> {
+        crate::image::registry_client::test_support::client(
+            None,
+            std::time::Duration::from_secs(300),
+        )
+    }
+
+    /// A resolver over the image cache in `temp` that runs `regctl_binary`.
+    #[cfg(unix)]
+    fn registry_resolver(temp: &TempDir, regctl_binary: &std::path::Path) -> ImageResolver {
+        let mut config = AppConfig::default();
+        ImageConfig::normalize(&mut config.image, temp.path(), temp.path());
+        let mut resolver = ImageResolver::new(&config);
+        resolver.regctl_binary = regctl_binary.to_path_buf();
+        resolver
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_registry_client_resolves_a_new_image_without_regctl() -> Result<()> {
+        use crate::image::test_support::{FakeRegistry, FakeRegistryLogin};
+
+        let temp = tempfile::tempdir()?;
+        let registry = FakeRegistry::start(FakeRegistryLogin::None).await;
+        let digest = registry.put_manifest("team/app", "v1", &overlaybd_manifest("first"));
+        registry.put_blob("team/app", IMAGE_CONFIG.as_bytes());
+        let no_regctl = std::path::Path::new("/no/regctl/on/this/node");
+        let mut resolver = registry_resolver(&temp, no_regctl);
+        resolver.registry = Some(registry_client());
+        let image_ref = format!("{}/team/app:v1", registry.host);
+
+        let first = resolver.resolve(DEFAULT_TEAM_ID, &image_ref).await?;
+        let again = resolver.resolve(DEFAULT_TEAM_ID, &image_ref).await?;
+
+        assert_eq!(first, again);
+        assert!(first.image_ref.ends_with(&digest), "{}", first.image_ref);
+        assert_eq!(first.base_context.cmd, Some(vec!["/bin/true".to_string()]));
+        // 2 manifest lookups, and the image config once.
+        assert_eq!(registry.requests(), 3);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regctl_fetches_an_image_config_that_the_client_does_not_get() -> Result<()> {
+        use crate::image::test_support::{FakeRegistry, FakeRegistryLogin};
+
+        let temp = tempfile::tempdir()?;
+        let registry = FakeRegistry::start(FakeRegistryLogin::None).await;
+        registry.put_manifest("team/app", "v1", &overlaybd_manifest("first"));
+        let regctl_dir = temp.path().join("regctl");
+        std::fs::create_dir_all(&regctl_dir)?;
+        let regctl = fake_regctl(&regctl_dir, IMAGE_CONFIG, "", 0);
+        let mut resolver = registry_resolver(&temp, &regctl);
+        resolver.registry = Some(registry_client());
+
+        let resolved = resolver
+            .resolve(DEFAULT_TEAM_ID, &format!("{}/team/app:v1", registry.host))
+            .await?;
+
+        assert_eq!(
+            resolved.base_context.cmd,
+            Some(vec!["/bin/true".to_string()])
+        );
+        // Only the blob fetch went to regctl; the manifest came from the client.
+        assert_eq!(
+            recorded_argv(&regctl_dir).first().map(String::as_str),
+            Some("blob")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regctl_answers_for_a_registry_that_asks_for_a_token() -> Result<()> {
+        use crate::image::test_support::{FakeRegistry, FakeRegistryLogin};
+
+        let temp = tempfile::tempdir()?;
+        let manifest = overlaybd_manifest("first");
+        let registry = FakeRegistry::start(FakeRegistryLogin::Token).await;
+        let regctl = fake_regctl(temp.path(), std::str::from_utf8(&manifest)?, "", 0);
+        let image_ref = format!("{}/team/app:v1", registry.host);
+
+        let fetched = oci_image::fetch_oci_manifest(
+            Some(&registry_client()),
+            &regctl,
+            &image_ref,
+            &detect_arch()?,
+            None,
+        )
+        .await?;
+
+        assert_eq!(
+            fetched.manifest_digest,
+            crate::digest::sha256_digest(&manifest)
+        );
+        assert_eq!(registry.requests(), 1);
+        assert_eq!(recorded_argv(temp.path()).last(), Some(&image_ref));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_with_its_own_credentials_stays_with_regctl() -> Result<()> {
+        use crate::image::test_support::{FakeRegistry, FakeRegistryLogin};
+
+        let temp = tempfile::tempdir()?;
+        let manifest = overlaybd_manifest("first");
+        let registry = FakeRegistry::start(FakeRegistryLogin::None).await;
+        registry.put_manifest("team/app", "v1", &manifest);
+        let regctl = fake_regctl(temp.path(), std::str::from_utf8(&manifest)?, "", 0);
+
+        oci_image::fetch_oci_manifest(
+            Some(&registry_client()),
+            &regctl,
+            &format!("{}/team/app:v1", registry.host),
+            &detect_arch()?,
+            Some(&temp.path().join("regctl-config-of-the-request.json")),
+        )
+        .await?;
+
+        assert_eq!(registry.requests(), 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_image_config_of_a_request_with_its_own_credentials_stays_with_regctl() -> Result<()>
+    {
+        use crate::image::test_support::{FakeRegistry, FakeRegistryLogin};
+
+        let temp = tempfile::tempdir()?;
+        let config = r#"{"config":{"Cmd":["/bin/true"]}}"#;
+        let registry = FakeRegistry::start(FakeRegistryLogin::None).await;
+        let digest = registry.put_blob("team/app", config.as_bytes());
+        let regctl = fake_regctl(temp.path(), config, "", 0);
+
+        let metadata = oci_image::fetch_oci_image_config_metadata(
+            Some(&registry_client()),
+            &regctl,
+            &format!("{}/team/app:v1", registry.host),
+            &digest,
+            Some(&temp.path().join("regctl-config-of-the-request.json")),
+        )
+        .await?;
+
+        assert_eq!(
+            metadata.base_context.cmd,
+            Some(vec!["/bin/true".to_string()])
+        );
+        assert_eq!(registry.requests(), 0);
         Ok(())
     }
 }

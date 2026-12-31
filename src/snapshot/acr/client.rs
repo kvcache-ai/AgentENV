@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -20,6 +20,10 @@ use tokio::time::sleep;
 use url::Url;
 
 use crate::digest;
+use crate::image::docker_auths::{
+    docker_auth_address_matches, docker_config_candidates, parse_docker_auths,
+    DockerRegistryCredentials,
+};
 use crate::repository::RepositoryError;
 
 use super::manifest::OCI_IMAGE_MANIFEST_MEDIA_TYPE;
@@ -93,12 +97,6 @@ pub(crate) struct AcrClient {
     options: AcrClientOptions,
     token_cache: Arc<Mutex<HashMap<String, CachedToken>>>,
     challenge_cache: Arc<Mutex<HashMap<String, String>>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DockerRegistryCredentials {
-    username: String,
-    password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -826,54 +824,6 @@ fn load_docker_credentials(
     Ok(None)
 }
 
-fn docker_config_candidates() -> Vec<PathBuf> {
-    [
-        std::env::var_os("DOCKER_CONFIG")
-            .map(PathBuf::from)
-            .map(|path| path.join("config.json")),
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|path| path.join(".docker/config.json")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
-fn parse_docker_auths(
-    auths: &serde_json::Value,
-    registry: &str,
-) -> Option<DockerRegistryCredentials> {
-    let obj = auths.as_object()?;
-    for (address, value) in obj {
-        if !docker_auth_address_matches(address, registry) {
-            continue;
-        }
-        if let Some(auth) = value.get("auth").and_then(serde_json::Value::as_str) {
-            if let Ok(decoded) = BASE64_STANDARD.decode(auth) {
-                if let Ok(decoded) = String::from_utf8(decoded) {
-                    if let Some((username, password)) = decoded.split_once(':') {
-                        return Some(DockerRegistryCredentials {
-                            username: username.to_string(),
-                            password: password.to_string(),
-                        });
-                    }
-                }
-            }
-        }
-        if let (Some(username), Some(password)) = (
-            value.get("username").and_then(serde_json::Value::as_str),
-            value.get("password").and_then(serde_json::Value::as_str),
-        ) {
-            return Some(DockerRegistryCredentials {
-                username: username.to_string(),
-                password: password.to_string(),
-            });
-        }
-    }
-    None
-}
-
 fn docker_credential_helper_for_registry(
     docker_config: &serde_json::Value,
     registry: &str,
@@ -970,28 +920,6 @@ fn parse_docker_credential_helper_output(
         username: credentials.username,
         password: credentials.secret,
     }))
-}
-
-fn docker_auth_address_matches(address: &str, registry: &str) -> bool {
-    let trimmed = address
-        .trim()
-        .trim_end_matches('/')
-        .trim_end_matches("/v1")
-        .trim_end_matches("/v2");
-    if trimmed == registry {
-        return true;
-    }
-    Url::parse(trimmed)
-        .ok()
-        .and_then(|url| {
-            let host = url.host_str()?;
-            Some(match url.port() {
-                Some(port) => format!("{host}:{port}"),
-                None => host.to_string(),
-            })
-        })
-        .as_deref()
-        == Some(registry)
 }
 
 fn parse_bearer_challenge(challenge: &str) -> Result<BearerChallenge, AcrClientError> {

@@ -157,6 +157,32 @@ User-visible rootfs images are selected at the template API layer.
 | `publish_pulled_images` | boolean | `true` | Publish pulled standard OCI images to the shared repository in the background, as `aenv/<host>/<path>:<tag>`. See [Published copies of pulled images](../concepts/sandboxes/starting.md#published-copies-of-pulled-images). |
 | `publish_pulled_registries` | array of strings | `[]` | Registry hosts whose pulled images `publish_pulled_images` publishes. An empty list allows every registry. `aenv pull --image` publishes regardless of both keys. |
 
+### Registry access
+
+A manifest lookup and the fetch of an image config first ask the registry from
+inside the server process, over HTTPS, on a connection that stays open between
+requests. A registry may redirect the config fetch to its blob storage over
+HTTPS; that request carries no login. This path answers for
+a registry that needs no login, and for one that asks for a Basic login that
+the `auths` of the runtime user's Docker configuration hold
+(`$DOCKER_CONFIG/config.json` or `~/.docker/config.json`).
+
+`regctl` answers every other request, and does all layer downloads, image
+copies and referrer lookups. It gets a request with its own credentials
+(`fromImageRegistry`), an image that the registry does not have, and an answer
+that is not a manifest. When the registry itself cannot be used this way (it
+asks for a token, refuses the login, redirects a manifest lookup, fails or does
+not answer), its lookups also go straight to `regctl` for the next five
+minutes.
+
+A registry that `regctl` has settings of its own for always goes to `regctl`:
+a mirror, a certificate or disabled TLS, for example. These settings are the
+entry of the registry under `hosts`, or a `hostDefault`, in the file that
+`REGCTL_CONFIG` names or in `~/.regctl/config.json`.
+
+The counter `agentenv_image_registry_requests_total` shows by `kind`
+(`manifest` or `config`) and `via` (`client` or `regctl`) which path answered.
+
 ### How the three registry settings interact
 
 Image resolution runs in two phases, and the three keys act at different points:
