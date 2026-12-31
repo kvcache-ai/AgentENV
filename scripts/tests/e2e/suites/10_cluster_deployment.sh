@@ -46,6 +46,30 @@ track_sandbox "$second_id"
 wait_for_sandbox_state "$first_id" "running" 30
 wait_for_sandbox_state "$second_id" "running" 30
 
+if e2e_mode_is "compose"; then
+  # Use the allocated rootfs ID. The entrypoint also creates dangling links
+  # for unused slots, and device zero may belong to another node.
+  (
+    # shellcheck source=/dev/null
+    source "${SUITE_DIR}/../lib/runtime.sh"
+    for node in agentenv-a agentenv-b; do
+      _compose_cmd exec -T "$node" bash -eu <<'NODE'
+        for rootfs in "$AENV_FIRECRACKER_WORK_DIR"/agentenv-fc-*/user-rootfs; do
+          [[ -b "$rootfs" ]] || continue
+          path=$(readlink -f "$rootfs")
+          [[ $path =~ /ublkb([0-9]+)$ ]] || continue
+          id=${BASH_REMATCH[1]}
+          test -b "/dev/ublkb$id"
+          test -c "/dev/ublkc$id"
+          exit 0
+        done
+        echo "No active ublk rootfs found" >&2
+        exit 1
+NODE
+    done
+  )
+fi
+
 first_owner_url=$(find_sandbox_node_url "$first_id")
 second_owner_url=$(find_sandbox_node_url "$second_id")
 assert_not_empty "$first_owner_url" "sandbox #1 resolves to a runtime node"

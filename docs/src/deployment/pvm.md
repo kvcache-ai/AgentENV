@@ -192,15 +192,14 @@ It does not install or load the PVM host kernel or `kvm_pvm`.
 
 ### Option B: Docker
 
-Use the dedicated PVM image:
+Complete the [Docker host setup](./docker.md#host-setup) after enabling
+PVM. From that checkout, use a PVM image that includes the TAP ownership
+fix described in the [Docker guide](./docker.md#build):
 
 ```bash
 docker pull ghcr.io/kvcache-ai/aenv-server:latest-pvm
 
-docker run --rm -it --name aenv-server \
-  --device /dev/kvm \
-  --privileged \
-  -v /dev:/dev \
+bash scripts/docker-run.sh --rm -it --name aenv-server \
   -p 8000:8000 \
   ghcr.io/kvcache-ai/aenv-server:latest-pvm
 ```

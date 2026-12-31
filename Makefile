@@ -15,6 +15,9 @@ DEPLOY_COMPOSE_FILE ?= deploy/docker-compose.yml
 # Guests need upstream DNS, not the host's loopback resolver stub.
 HOST_RESOLV_CONF ?= $(firstword $(wildcard /run/systemd/resolve/resolv.conf /etc/resolv.conf))
 export HOST_RESOLV_CONF
+# Only startup needs a live ublk driver. Allow builds and teardown without it.
+deploy-up deploy-up-no-build: export AENV_UBLK_CHAR_MAJOR = $(shell awk '$$2 == "ublk-char" {print $$1}' /proc/devices)
+deploy-build deploy-down deploy-logs deploy-ps: export AENV_UBLK_CHAR_MAJOR = 0
 APT_MIRROR_BASE ?=
 KUBECTL ?= kubectl
 K8S_NAMESPACE ?= agentenv-system

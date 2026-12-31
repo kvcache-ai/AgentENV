@@ -6,30 +6,49 @@ Run a single AgentENV node in a Docker container. This avoids installing the Rus
 
 - Linux kernel 6.8+
 - `/dev/kvm` access for Firecracker microVM execution
-- Docker
+- Local, rootful Docker Engine with seccomp enabled, systemd-udevd and devtmpfs
+- Git, curl, Python 3.9+ and (on AppArmor hosts) `apparmor_parser`
+
+Use a dedicated, trusted host. The node still runs as root with
+`CAP_SYS_ADMIN` and `CAP_NET_ADMIN`. It can manage ublk devices on that host,
+including those of other nodes. Do not co-locate unrelated ublk workloads.
+Rootless Docker, remote daemons and user namespace remapping are unsupported.
 
 If the server does not support standard KVM, follow
 [PVM Deployment](./pvm.md) for the required host setup and PVM image.
 
-## Build
+## Host setup
 
-**Option A — Pre-built Image**
-
-```bash
-docker pull ghcr.io/kvcache-ai/aenv-server:latest
-
-curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/docker-setup.sh | sudo bash
-```
-
-**Option B — Build from Source**
+Run once on the Docker host and repeat after updating the policy files:
 
 ```bash
-git clone https://github.com/kvcache-ai/AgentENV.git
+git clone --depth 1 https://github.com/kvcache-ai/AgentENV.git
 cd AgentENV
 sudo bash scripts/docker-setup.sh
+sudo bash scripts/docker-node-setup.sh
+```
+
+The second script installs a udev rule and a tmpfiles entry for
+`/dev/aenv-ublk`, records available network modules in
+`/etc/modules-load.d/aenv-docker.conf`, and loads the `aenv-node` profile on
+AppArmor hosts. It verifies a pinned Moby seccomp profile from GitHub and
+adds the three io_uring calls required by storage. Keep
+`/etc/agentenv/docker/seccomp.json` available to the local Docker client.
+
+## Build
+
+Use a server with [the TAP ownership fix](https://github.com/kvcache-ai/AgentENV/pull/638).
+Older images can pass the health check but fail to attach tap0 on cold start.
+Build from this checkout when unsure:
+
+```bash
 docker build --build-arg AENV_GIT_COMMIT="$(git rev-parse --short HEAD)" \
   -f deploy/docker/Dockerfile.agentenv -t aenv:latest .
 ```
+
+To use a compatible published image instead, run
+`docker pull ghcr.io/kvcache-ai/aenv-server:latest` and substitute that image for
+`aenv:latest` in the run command.
 
 The Docker context excludes `.git`, so pass the source commit at build time
 for `GET /nodes` to report it. Without that argument the image reports
@@ -55,14 +74,30 @@ published images (fat LTO, stripped); this takes noticeably longer.
 ## Run
 
 ```bash
-docker run --rm -it \
+bash scripts/docker-run.sh --rm -it \
   --name aenv-server \
-  --device /dev/kvm --privileged -v /dev:/dev \
   -p 8000:8000 \
-  ghcr.io/kvcache-ai/aenv-server:latest   # or aenv:latest if built from source
+  aenv:latest
 ```
 
-The `--privileged` flag is required for Firecracker's network namespace operations (veth pairs, iptables). The runtime image pre-bakes assets into `/opt/aenv/deps`, selected by `AENV_DEPS_PATH`; startup downloads any missing dependencies. The server is accessible at `http://127.0.0.1:8000` once ready.
+Run the helper from the same checkout. It accepts Docker options before
+the image name. Keep the checkout available for container restarts.
+Recreate existing containers to apply the policy. Stop and remove the old
+container only after preserving its state and credentials.
+
+The node keeps Docker's private `/dev`. Docker maps KVM, TUN and ublk-control.
+udev hard-links new ublk character and block devices into a read-only bind
+mount. The block rule uses major 259 (shared with other disks), so the
+filtered directory and dropping `CAP_MKNOD` are both important. The device
+rules do not isolate one node's ublk devices from another's. Recreate the
+containers if the ublk character major or device limit changes.
+
+The entrypoint makes `/proc/sys/net` writable for network namespace setup
+while keeping the rest of `/proc/sys` read-only. Use Docker's private network
+namespace and the default `/run/aenv` runtime path. The AppArmor profile
+restricts namespace mounts to `/run/aenv/netns/`.
+
+The runtime image pre-bakes assets into `/opt/aenv/deps`, selected by `AENV_DEPS_PATH`; startup downloads any missing dependencies. The server is accessible at `http://127.0.0.1:8000` once ready.
 
 On normal startup, the server generates the API key inside the container at
 `/workspace/env/secrets/api-key`. Read it while the container is running with:
@@ -78,5 +113,6 @@ stable across container replacements.
 ## Verify
 
 ```bash
-curl http://127.0.0.1:8000/health
+curl -f http://127.0.0.1:8000/health
+bash scripts/tests/test-docker-node.sh aenv-server
 ```

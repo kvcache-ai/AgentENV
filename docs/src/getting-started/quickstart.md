@@ -46,27 +46,32 @@ default. Transient namespace and daemon-socket state lives under `/run/aenv`.
 
 **Option B — Docker**
 
+Use a dedicated Linux host. Review the [Docker host requirements and device
+access](../deployment/docker.md#prerequisites) before setup.
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/scripts/docker-setup.sh | sudo bash
-docker pull ghcr.io/kvcache-ai/aenv-server:latest
-docker run --rm -it \
+git clone --depth 1 https://github.com/kvcache-ai/AgentENV.git
+cd AgentENV
+sudo bash scripts/docker-setup.sh
+sudo bash scripts/docker-node-setup.sh
+docker build --build-arg AENV_GIT_COMMIT="$(git rev-parse --short HEAD)" \
+  -f deploy/docker/Dockerfile.agentenv -t aenv:latest .
+bash scripts/docker-run.sh --rm -it \
   --name aenv-server \
-  --device /dev/kvm --privileged -v /dev:/dev \
   -p 8000:8000 \
-  ghcr.io/kvcache-ai/aenv-server:latest
+  aenv:latest
 ```
 
-To customize the server configuration, download and edit the configuration file, then mount it at the path used by the container:
+To customize the server configuration, stop the previous container and mount a copy of the configuration from the same checkout:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kvcache-ai/AgentENV/main/config/default.toml -o config.toml
+cp config/default.toml config.toml
 vim config.toml
-docker run --rm -it \
+bash scripts/docker-run.sh --rm -it \
   --name aenv-server \
-  --device /dev/kvm --privileged -v /dev:/dev \
   -v "$PWD/config.toml:/workspace/config/default.toml:ro" \
   -p 8000:8000 \
-  ghcr.io/kvcache-ai/aenv-server:latest
+  aenv:latest
 ```
 
 To change the port, add the `-e API_ADDR` and `-p` flags.

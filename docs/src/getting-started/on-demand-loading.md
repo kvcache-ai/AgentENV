@@ -86,12 +86,11 @@ the updated configuration and shared snapshot directory:
 ```bash
 # The /mnt/aenv-snapshots mount is required only when using POSIXFS.
 docker stop CONTAINER_ID_OR_NAME
-docker run --rm -it --name aenv-server \
-  --device /dev/kvm --privileged -v /dev:/dev \
+bash scripts/docker-run.sh --rm -it --name aenv-server \
   -v "$PWD/config.toml:/workspace/config/default.toml:ro" \
   -v /mnt/aenv-snapshots:/mnt/aenv-snapshots \
   -p 8000:8000 \
-  ghcr.io/kvcache-ai/aenv-server:latest
+  aenv:latest
 ```
 
 Once configured, AgentENV loads templates and snapshots from shared storage by
