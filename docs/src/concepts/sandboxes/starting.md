@@ -271,8 +271,12 @@ settings say:
 aenv pull --image python:3.12
 ```
 
-Resolving `python:3.12` itself does not change and never reads the
-repository. Build names have a single segment, so these tags never meet the
+For `python:3.12`, AgentENV checks the team's compatible published copies in
+`search_registries` order before contacting any allowed registry. A fully
+qualified name checks only the named registry's copy. Run `aenv pull --image`
+to refresh a published tag from upstream.
+
+Build names have a single segment, so these tags never meet the
 tags of `aenv build --image`. Publication does not delay or fail the pull; a
 failure is logged and retried on a later pull. The tag records the source
 manifest, so an unchanged image is not published again, and a pull of a new

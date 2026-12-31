@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 use super::cache::{ImageCacheService, OverlaybdLayerStore};
 use super::oci_image;
 use super::resolver::{detect_arch, resolved_from_cached_config, ResolvedBlockImage};
-use super::{ImageError, ImageResult, PublishedImage};
+use super::{ImageError, ImageResult, ImageTagRecord, PublishedImage};
 use crate::layer::{LayerRef, PreparedLayerUpload};
 use crate::metadata::{commit_with_layer_restore, map_meta_error, MetaClient, MetaError};
 use crate::repository::{BlobKey, BlobLocation, Repository};
@@ -165,6 +165,39 @@ impl PublishedImageStore {
         self.materialize_published_image(digest, image).await
     }
 
+    async fn lookup_tag(
+        &self,
+        team: TeamId,
+        tag: &ImageTag,
+    ) -> ImageResult<Option<(ImageTagRecord, PublishedImage)>> {
+        self.meta
+            .get_image_tag(team, tag.clone())
+            .await
+            .map_err(|error| ImageError::Other(anyhow::Error::from(map_meta_error(error))))
+    }
+
+    /// Only implicit OCI lookups can fall back to the registry. An explicit
+    /// `aenv/...` reference still reports a missing or incompatible image.
+    pub(super) async fn resolve_pulled(
+        &self,
+        team: TeamId,
+        tag: &ImageTag,
+        arch: &str,
+    ) -> ImageResult<Option<ResolvedBlockImage>> {
+        let Some((entry, image)) = self.lookup_tag(team, tag).await? else {
+            return Ok(None);
+        };
+        if entry.source_manifest_digest.is_none()
+            || image.architecture != oci_image::host_arch_to_oci(arch)?
+        {
+            return Ok(None);
+        }
+        self.materialize_published_image(&entry.image_digest, image)
+            .await
+            .map(Some)
+            .map_err(|error| error.context(format_args!("image tag '{tag}'")))
+    }
+
     /// Resolves a tag to the digest it points to now. The result carries only
     /// the digest, so moving the tag later never changes this resolution.
     pub(super) async fn resolve_tag(
@@ -175,14 +208,12 @@ impl PublishedImageStore {
         let tag = ImageTag::parse(reference).map_err(|error| ImageError::InvalidReference {
             reason: error.to_string(),
         })?;
-        let (tag_entry, image) = self
-            .meta
-            .get_image_tag(team, tag.clone())
-            .await
-            .map_err(|error| ImageError::Other(anyhow::Error::from(map_meta_error(error))))?
-            .ok_or_else(|| ImageError::NotFound {
-                reason: format!("image tag '{tag}' was not found"),
-            })?;
+        let (tag_entry, image) =
+            self.lookup_tag(team, &tag)
+                .await?
+                .ok_or_else(|| ImageError::NotFound {
+                    reason: format!("image tag '{tag}' was not found"),
+                })?;
         let digest = tag_entry.image_digest.as_str();
         debug!(%tag, digest, "resolved image tag");
         self.materialize_published_image(digest, image)
