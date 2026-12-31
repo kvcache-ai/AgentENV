@@ -392,6 +392,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		upstreamURL,
 		node,
 		proxyRequestOptions{
+			routeSource:      routeSource,
 			recordAssignment: shouldRecordAssignment(r, routeSource, hasSandbox),
 			hostRoute:        hostRoute,
 			flushImmediately: longLived,
@@ -442,6 +443,7 @@ func schedulerResponseError(err error) *proxyResponseError {
 }
 
 type proxyRequestOptions struct {
+	routeSource      routeSource
 	recordAssignment bool
 	hostRoute        *hostRoute
 	flushImmediately bool
@@ -538,7 +540,7 @@ func (s *Server) proxyRequest(
 	}
 
 	proxyStart := time.Now()
-	route := gatewayRouteLabel(proxyReq.URL.Path)
+	route := gatewayUpstreamRouteLabel(options.routeSource, proxyReq.URL.Path)
 	proxy.ServeHTTP(w, proxyReq)
 	recordGatewayUpstreamProxy(route, proxyStart, w, proxyReq.Context())
 }

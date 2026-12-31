@@ -36,6 +36,14 @@ func TestGatewayRouteLabelSandboxRoutes(t *testing.T) {
 		if got := gatewayRouteLabel(path); got != want {
 			t.Fatalf("gatewayRouteLabel(%q) = %q, want %q", path, got, want)
 		}
+		if got := gatewayUpstreamRouteLabel(routeSourceSchedule, path); got != want {
+			t.Fatalf("upstream control-plane label for %q = %q, want %q", path, got, want)
+		}
+		for _, source := range []routeSource{routeSourceHost, routeSourceHeader} {
+			if got := gatewayUpstreamRouteLabel(source, path); got != "/proxy/*" {
+				t.Fatalf("upstream %s label for %q = %q, want /proxy/*", source, path, got)
+			}
+		}
 	}
 }
 

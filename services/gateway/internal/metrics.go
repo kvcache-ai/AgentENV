@@ -217,6 +217,15 @@ func httpStatusLabel(w http.ResponseWriter, ctx context.Context) string {
 	}
 }
 
+// The upstream histogram has no route_source label. Keep sandbox paths
+// separate from control-plane routes even when they share a path.
+func gatewayUpstreamRouteLabel(source routeSource, path string) string {
+	if isDataPlaneRouteSource(source) {
+		return "/proxy/*"
+	}
+	return gatewayRouteLabel(path)
+}
+
 func gatewayRouteLabel(path string) string {
 	trimmed := strings.TrimRight(strings.TrimSpace(path), "/")
 	if trimmed == "" {
