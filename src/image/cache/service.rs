@@ -2134,11 +2134,48 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn chmod_denies_unlink(root: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = root.join("chmod-unlink-probe");
+        let file = dir.join("entry");
+        std::fs::create_dir(&dir).expect("create unlink probe dir");
+        std::fs::write(&file, b"probe").expect("write unlink probe file");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("make unlink probe dir read-only");
+        let denied = std::fs::remove_file(&file).is_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore unlink probe dir permissions");
+        let _ = std::fs::remove_dir_all(&dir);
+        denied
+    }
+
+    #[cfg(unix)]
+    fn chmod_denies_stat(root: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = root.join("chmod-stat-probe");
+        let file = dir.join("entry");
+        std::fs::create_dir(&dir).expect("create stat probe dir");
+        std::fs::write(&file, b"probe").expect("write stat probe file");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000))
+            .expect("make stat probe dir unreadable");
+        let denied = std::fs::metadata(&file).is_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore stat probe dir permissions");
+        let _ = std::fs::remove_dir_all(&dir);
+        denied
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn capacity_eviction_skips_eviction_when_reference_unlink_fails() {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = TempDir::new().expect("tempdir");
+        if !chmod_denies_unlink(temp.path()) {
+            return;
+        }
         let service = test_service(&temp);
         let commit_path = write_commit(&service, "sha256:unlink-layer", b"payload");
         let config_path = service.config_dir.join(
@@ -2239,6 +2276,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = TempDir::new().expect("tempdir");
+        if !chmod_denies_stat(temp.path()) {
+            return;
+        }
         let service = test_service(&temp);
         let kept = reference_record("registry.example/app:stat-err", "sha256:stat-err");
         service.record_image_reference(&kept).await.expect("record");
