@@ -3436,6 +3436,11 @@ where
         }
     }
 
+    pub(crate) async fn add_metadata_for_test(&self, metadata: SandboxMetadata) -> Result<()> {
+        self.store.add(metadata).await?;
+        Ok(())
+    }
+
     pub(crate) async fn set_metadata_state_for_test(
         &self,
         sandbox_id: SandboxId,
@@ -3453,7 +3458,7 @@ where
                     state,
                     ..Default::default()
                 };
-                self.store.add(metadata.clone()).await?;
+                self.add_metadata_for_test(metadata).await?;
             }
         }
 

@@ -243,7 +243,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	if !isDataPlaneRouteSource(routeSource) {
 		if status := s.controlPlaneStatus(r); status != 0 {
-			if isTeamKeyCreation(r) {
+			if isTeamKeyCreation(r) || (nodeDetail && r.Method == http.MethodPost) {
 				s.writeJSONError(w, status, http.StatusText(status))
 				return
 			}
@@ -424,6 +424,12 @@ func schedulerResponseError(err error) *proxyResponseError {
 		switch st.Code() {
 		case codes.InvalidArgument:
 			code, message = http.StatusBadRequest, st.Message()
+		case codes.Unauthenticated:
+			code, message = http.StatusUnauthorized, http.StatusText(http.StatusUnauthorized)
+		case codes.PermissionDenied:
+			code, message = http.StatusForbidden, http.StatusText(http.StatusForbidden)
+		case codes.Aborted:
+			code, message = http.StatusConflict, st.Message()
 		case codes.NotFound:
 			code, message = http.StatusNotFound, st.Message()
 		case codes.ResourceExhausted:
@@ -1006,8 +1012,8 @@ func isTeamKeyCreation(r *http.Request) bool {
 
 // controlPlaneStatus validates a control-plane credential before scheduling
 // or fanning out, and returns 0 when the request may proceed. A runtime node
-// says who a team key authenticates as. Nodes repeat the check on the request
-// itself and enforce resource ownership.
+// says who a team key authenticates as. Nodes repeat the check for requests
+// forwarded with the caller's credentials.
 func (s *Server) controlPlaneStatus(r *http.Request) int {
 	hasAdminToken := len(r.Header.Values(headerAdminToken)) > 0
 	if hasAdminToken && !singleHeaderMatches(r.Header, headerAdminToken, s.apiKey) {

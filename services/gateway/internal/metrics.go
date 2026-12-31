@@ -48,6 +48,10 @@ type statusRecorder struct {
 	routeSource routeSource
 }
 
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 func (r *statusRecorder) WriteHeader(status int) {
 	if r.status != 0 {
 		return
@@ -242,6 +246,9 @@ func gatewayRouteLabel(path string) string {
 	case "nodes":
 		if len(parts) == 2 {
 			return "/nodes/{node_id}"
+		}
+		if len(parts) == 3 && parts[2] == "sandboxes" {
+			return "/nodes/{node_id}/sandboxes"
 		}
 	case "snapshots":
 		if len(parts) == 2 {

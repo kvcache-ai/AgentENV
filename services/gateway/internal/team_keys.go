@@ -12,6 +12,9 @@ import (
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -79,15 +82,28 @@ func (c *teamKeyCache) resolve(raw string, lookup func() (teamKey, error)) (team
 	return key, nil
 }
 
-// lookupTeamKey asks an active runtime node who raw authenticates as.
-func (s *Server) lookupTeamKey(ctx context.Context, raw string) (teamKey, error) {
+func (s *Server) selectAuthNode(ctx context.Context) (*schedulerv1.Node, error) {
 	rpcStart := time.Now()
-	scheduled, err := s.scheduler.Schedule(ctx, &schedulerv1.ScheduleRequest{SandboxAgnostic: true})
+	resp, err := s.scheduler.GetAuthNode(ctx, &schedulerv1.GetAuthNodeRequest{})
+	recordGatewaySchedulerRPC("GetAuthNode", rpcStart, err)
+	if status.Code(err) != codes.Unimplemented {
+		return resp.GetNode(), err
+	}
+
+	// Older schedulers only support active nodes for credential checks.
+	rpcStart = time.Now()
+	legacy, err := s.scheduler.Schedule(ctx, &schedulerv1.ScheduleRequest{SandboxAgnostic: true})
 	recordGatewaySchedulerRPC("Schedule", rpcStart, err)
+	return legacy.GetNode(), err
+}
+
+// lookupTeamKey asks a runtime node who raw authenticates as.
+func (s *Server) lookupTeamKey(ctx context.Context, raw string) (teamKey, error) {
+	node, err := s.selectAuthNode(ctx)
 	if err != nil {
 		return teamKey{}, fmt.Errorf("select a node: %w", err)
 	}
-	target, err := joinUpstream(scheduled.GetNode().GetEndpoint(), nodeAuthPath, nodeAuthPath, "")
+	target, err := joinUpstream(node.GetEndpoint(), nodeAuthPath, nodeAuthPath, "")
 	if err != nil {
 		return teamKey{}, fmt.Errorf("build node auth URL: %w", err)
 	}

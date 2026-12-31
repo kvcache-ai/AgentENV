@@ -7,7 +7,7 @@ Go implementation of a distributed Gateway and pluggable Scheduler for AgentENV.
 - Gateway routes control-plane requests by real-time scheduling.
 - Gateway aggregates `GET /sandboxes` and `GET /v2/sandboxes` across all scheduler nodes.
 - Gateway aggregates `GET /nodes` across all observed nodes in the scheduler.
-- Gateway resolves `GET /nodes/{id}` via scheduler and proxies to the target node.
+- Gateway proxies node details and sandbox lists to the runtime. The scheduler coordinates admission changes.
 - Gateway routes sandbox requests by existing sandbox-to-node binding.
 - Scheduler exposes gRPC API and supports pluggable strategy providers.
 - Built-in strategies in v1: round_robin and random.
@@ -119,10 +119,12 @@ make run-gateway
 The default local config uses `127.0.0.1:9090` for the scheduler.
 
 The gateway and runtime nodes require the same API key for control-plane APIs.
-The gateway reads `AENV_API_KEY` or `/run/secrets/api-key`; it does not generate
-a key. It does not read the metadata catalog: for a team API key, it asks a
-runtime node who the key authenticates as (`GET /internal/auth`) and keeps the
-answer for 10 seconds.
+The gateway reads `AENV_API_KEY` or `/run/secrets/api-key`. For a team API
+key, it calls `GetAuthNode` to select a runtime, sends the key directly to
+that runtime's `GET /internal/auth` endpoint and caches the answer for
+10 seconds. The selection RPC carries no credentials. When no active node
+is available, only `GetAuthNode` can fall back to a draining node with a
+fresh heartbeat.
 
 The gateway routes data-plane requests without authenticating them
 because only the owning runtime has the sandbox policy needed to distinguish
@@ -159,7 +161,7 @@ General config notes:
 - With it on, N replicas compete for a `coordination.k8s.io/Lease`. Exactly one leader schedules and processes heartbeats; only that replica opens the scheduler gRPC listener. A connection routed to a standby during Service endpoint propagation is refused, so clients can reconnect.
 - Readiness probes should target the leader-specific health service `scheduler.v1.Scheduler/leader` (`grpc_health_probe -service=scheduler.v1.Scheduler/leader`) so Service endpoints contain only the leader. All replicas serve HTTP `GET /livez` on the metrics port (default 9101), including while waiting for the lease.
 - Traffic rules: node heartbeats → scheduler Service (leader only); gateway writes (`Schedule`, `RecordAssignment`) → same Service; gateway reads (`LookupNode`) → same Service, answered by the leader.
-- On failover, the new leader pulls each node's admin `/nodes` snapshot (sync-node-snapshots) instead of waiting for the next heartbeat; pulls authenticate with the `X-API-Key` header set from `SCHEDULER_NODE_ADMIN_API_KEY` — pass it via env/Secret (the HA overlay mounts the shared `agentenv-auth` Secret), not via config files.
+- On failover, the new leader pulls each node's admin `/nodes` snapshot (sync-node-snapshots) instead of waiting for the next heartbeat; pulls authenticate with the `X-API-Key` header set from `SCHEDULER_NODE_ADMIN_API_KEY` — pass it via env/Secret (`agentenv-auth`).
 - `redis_addr` is optional but recommended: without it, failover loses routing for pre-failover sandboxes (documented degraded mode). Under election the binding TTL is floored to `lease_duration + 90s` so bindings outlive the failover budget.
 - Mutually exclusive with `--query-only`. Ready-made manifests: `deploy/k8s/overlays/ha` (see its README for upgrade ordering).
 
@@ -328,7 +330,7 @@ When all nodes are filtered out, sandbox placement and build allocation requests
 - `gateway.cluster_list_node_timeout` (default `5s`) bounds each node call of a cluster list, so one node that accepts the call and never answers cannot hold the list until `gateway.request_timeout`. It must be a duration string greater than zero; `GATEWAY_CLUSTER_LIST_NODE_TIMEOUT` overrides it.
 - A caller that sends the request header `x-agentenv-allow-partial: true` accepts a partial cluster list. The gateway then leaves out a node that cannot be reached, passes `gateway.cluster_list_node_timeout`, returns a 5xx response, or returns a body that does not decode. It answers `200` with the sandboxes of the other nodes and marks the response with `x-agentenv-unreachable-node-count` (the exact number of nodes left out) and `x-agentenv-unreachable-nodes` (their IDs, percent-encoded and comma-separated, at most 32). A complete list carries neither header. A node's 4xx response still fails the whole list with that status, and the list still fails with `502` when no node answers. `GET /v2/sandboxes` fans out again for every page, so every page carries its own headers, and `x-total-running` counts only the nodes that answered.
 - `GET /nodes` returns scheduler-observed node snapshots (including runtime/resource counters), with optional `clusterID` filtering.
-- `GET /nodes/{id}` resolves node endpoint via scheduler and then proxies to the runtime node's admin endpoint.
+- `GET /nodes/{id}` and `GET /nodes/{id}/sandboxes` resolve the node through the scheduler with the optional `clusterID` and forward the runtime's response unchanged.
 - `GATEWAY_REQUEST_TIMEOUT=<duration>` overrides `gateway.request_timeout` from the environment (for example, `1m30s`).
 - `GATEWAY_QUERY_ONLY_SCHEDULER_ADDR=<addr>` overrides `gateway.query_only_scheduler_addr` from the environment.
 - `gateway.sandbox_proxy_domains` enables host-based sandbox data-plane routing for `{port}-{sandboxID}.{domain}` URLs. Domains are normalized to lowercase, deduplicated, and must be valid DNS names. Sandbox IDs used in host routes must be lowercase RFC 952/1123 DNS labels, and the full `{port}-{sandboxID}` label must be at most 63 characters.
@@ -346,6 +348,55 @@ Examples:
 LOG_FORMAT=console make run-scheduler
 LOG_FORMAT=json make run-gateway
 ```
+
+## Drain a runtime node
+
+Set `AENV_URL` to the gateway base URL and `NODE_ID` to the node ID from
+`GET /nodes`. The runtime needs `observability.enabled`,
+`cluster.scheduler_endpoint` and `observability.scheduler_report.enabled`.
+Call the gateway with the deployment admin key or an admin team's API key.
+Ordinary team keys receive `403`.
+The optional `clusterID` in the JSON body must match the node's cluster UUID.
+
+```bash
+curl -fsS -X POST "$AENV_URL/nodes/$NODE_ID" \
+  -H "X-API-Key: $AENV_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"status":"draining"}'
+```
+
+The scheduler stops new placement before asking the node to drain.
+`204` confirms both steps. The runtime rejects new sandbox creation,
+cold starts and forks with `503`. Already admitted requests can finish.
+Existing sandboxes keep their routes and can resume. Draining does not stop the process.
+
+Use `GET /nodes` to check the scheduler's effective status. The detail endpoint
+`GET /nodes/{id}` reports live metrics and local admission while the runtime
+is reachable. During a Kubernetes drain, the list can show `draining` while
+the runtime still reports `ready`.
+
+Both endpoints return `statusChangedAt` in UTC (RFC 3339). It marks when
+the displayed status took effect. The runtime starts in `ready` on each
+restart. Repeating a status or sending routine heartbeats preserves the
+timestamp. The scheduler dates `unhealthy` from the heartbeat deadline
+and recovery from the first report after that deadline.
+During rolling upgrades, an older scheduler or runtime can omit the field.
+
+Check `GET /nodes` for `sandboxCount`, `sandboxStartingCount` and
+`sandboxPausedCount` before shutdown. `GET /nodes/{id}/sandboxes` lists only
+running user sandboxes.
+
+Repeat the POST with `{"status":"ready"}` to resume local admission.
+The scheduler waits for the node's acknowledgement before allowing new
+placement. Kubernetes termination and `no_schedule_pod_selector` still
+prevent placement. Restarting the runtime clears the manual drain.
+
+The gateway returns `409` for overlapping updates to the same node, a change
+of node instance or endpoint during an update, or a conflict reported by the
+runtime. Recheck the node before retrying. If the node's response is lost,
+the scheduler keeps placement blocked until a fresh heartbeat
+confirms the state or a retry succeeds. Repeating either status is safe.
+Direct runtime requests change only local admission and rely on heartbeats
+to update the scheduler. Use the gateway for coordinated changes.
 
 ## Gateway HTTPS
 
@@ -596,6 +647,7 @@ Proto contract: api/proto/scheduler.proto
 Methods:
 
 - Schedule
+- GetAuthNode
 - ListNodes
 - LookupNode
 - RecordAssignment
@@ -603,4 +655,5 @@ Methods:
 - ListObservedNodes
 - ReportSandboxEvent
 - GetNode
+- SetNodeStatus
 - UnregisterNode

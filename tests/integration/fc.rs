@@ -8,6 +8,7 @@ use agentenv::sandbox::{
     ProcessOutput, SandboxBackend, SandboxExecutor, SandboxNetworkEgressPolicy,
     SandboxNetworkPolicy,
 };
+use agentenv::snapshot::mock::wait_for_startup_recording;
 use agentenv::snapshot::SnapshotPlacement;
 use agentenv::types::SandboxId;
 use anyhow::{bail, Context, Result};
@@ -168,6 +169,7 @@ async fn microvm_lifecycle_and_snapshot_preserve_disk_state() -> Result<()> {
 
     sandbox.resume().await?;
     verify_disk_marker(&mut sandbox).await?;
+    wait_for_startup_recording(snapshot).await?;
 
     let snapshot = sandbox
         .capture_snapshot(
@@ -187,7 +189,7 @@ async fn microvm_lifecycle_and_snapshot_preserve_disk_state() -> Result<()> {
     resumed.start().await?;
     verify_disk_marker(&mut resumed).await?;
     resumed.stop().await?;
-    Ok(())
+    wait_for_startup_recording(snapshot).await
 }
 
 async fn serve_tools_rootfs(
@@ -418,7 +420,7 @@ async fn run_memory_snapshot_format_and_resume_case() -> Result<()> {
     .await?;
 
     let mut resumed = FirecrackerSandbox::from_snapshot_files(
-        snapshot,
+        Arc::clone(&snapshot),
         agentenv::sandbox::FirecrackerCommonConfig::from_global_config()?,
         SandboxId::new(),
         None,
@@ -426,7 +428,7 @@ async fn run_memory_snapshot_format_and_resume_case() -> Result<()> {
     resumed.start().await?;
     verify_disk_marker(&mut resumed).await?;
     resumed.stop().await?;
-    Ok(())
+    wait_for_startup_recording(snapshot).await
 }
 
 /// Direct OverlayBD memory layers are built from Firecracker memory ranges
@@ -470,6 +472,17 @@ async fn backend_pause_state_round_trips_through_encoded_artifacts() -> Result<(
 
 #[tokio::test]
 async fn consecutive_captures_keep_memory_baseline_and_release_generations() -> Result<()> {
+    // A background startup recorder can hold a generation after its last reader exits.
+    async fn wait_for_release(dir: &Path) -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while dir.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("snapshot generation still in use: {}", dir.display()))
+    }
+
     const MEMORY_REQUEST: &str = "printf '%s\\n' \"$1\" > /tmp/memory-commands; \
         read -r state < /tmp/memory-replies; printf '%s' \"$state\"";
     common::setup().await;
@@ -505,12 +518,21 @@ async fn consecutive_captures_keep_memory_baseline_and_release_generations() -> 
         .parent()
         .unwrap()
         .to_path_buf();
-    let baseline_layers =
-        lower_file_paths_from_image_config(&baseline.runtime_manifest().memory.image_config_path)?;
+    // Each generation owns its files, so compare layer identities across captures.
+    let memory_layer_ids = |path: &Path| -> Result<Vec<String>> {
+        Ok(overlaybd::config::load_image_config(path)?
+            .lowers
+            .into_iter()
+            .map(|layer| layer.uuid)
+            .collect())
+    };
+    let mut previous = memory_layer_ids(&baseline.runtime_manifest().memory.image_config_path)?;
+    let initial_len = previous.len();
+    let common = agentenv::sandbox::FirecrackerCommonConfig::from_global_config()?;
+    let incremental = common.track_dirty_pages && common.clear_dirty_pages;
     let mut running = FirecrackerSandbox::from_snapshot_files(
         std::sync::Arc::clone(&baseline),
-        agentenv::sandbox::FirecrackerCommonConfig::from_global_config()
-            .expect("snapshot launch config"),
+        common,
         SandboxId::new(),
         None,
     )?;
@@ -535,16 +557,25 @@ async fn consecutive_captures_keep_memory_baseline_and_release_generations() -> 
         .await?;
         let manifest = captured.runtime_manifest();
         let generation_dir = manifest.vm_state_path.parent().unwrap().to_path_buf();
-        let memory_layers = lower_file_paths_from_image_config(&manifest.memory.image_config_path)?;
-        assert_eq!(memory_layers.len(), baseline_layers.len() + 1);
+        let layers = memory_layer_ids(&manifest.memory.image_config_path)?;
+        let (delta, inherited) = layers.split_last().context("missing memory delta")?;
+        assert!(
+            !delta.is_empty() && !previous.contains(delta),
+            "{command}: expected a new memory delta"
+        );
+        // The first dirty capture advances the incremental baseline. Later
+        // captures may skip CLEAR on high overlap and replace only the last delta.
+        let expected = if !incremental {
+            &previous[..initial_len]
+        } else if previous.len() > initial_len + 1 && inherited.len() < previous.len() {
+            &previous[..previous.len() - 1]
+        } else {
+            &previous[..]
+        };
+        assert_eq!(inherited, expected, "{command}: unexpected memory baseline");
+        previous = layers;
         drop(captured);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while generation_dir.exists() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("unused capture must be reclaimed")?;
+        wait_for_release(&generation_dir).await?;
         assert!(
             baseline_dir.exists(),
             "running memory still needs its baseline"
@@ -559,15 +590,15 @@ async fn consecutive_captures_keep_memory_baseline_and_release_generations() -> 
         .await?;
     running.stop().await?;
     drop(running);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while baseline_dir.exists() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("stopped baseline has no remaining owner")?;
+    wait_for_release(&baseline_dir).await?;
+    let final_dir = paused
+        .runtime_manifest()
+        .vm_state_path
+        .parent()
+        .unwrap()
+        .to_path_buf();
     let mut resumed = FirecrackerSandbox::from_snapshot_files(
-        std::sync::Arc::clone(&paused),
+        paused,
         agentenv::sandbox::FirecrackerCommonConfig::from_global_config()
             .expect("snapshot launch config"),
         SandboxId::new(),
@@ -580,6 +611,8 @@ async fn consecutive_captures_keep_memory_baseline_and_release_generations() -> 
     assert_eq!(output.exit_code, 0, "{}", output.stderr);
     assert_eq!(output.stdout, "changed:changed");
     resumed.stop().await?;
+    drop(resumed);
+    wait_for_release(&final_dir).await?;
     Ok(())
 }
 
@@ -662,23 +695,27 @@ async fn repeated_capture_and_pause_compacts_live_disks_without_losing_old_snaps
         drop(paused);
         if capture == 2 {
             let mut config = state.snapshot_config().clone();
+            // Incremental capture retains the first delta before the next pause
+            // seals its upper. Pad with the newest layer to preserve both writes.
+            let incremental = config.common.track_dirty_pages && config.common.clear_dirty_pages;
+            let expected_layers = if incremental { 2 } else { 1 };
             let memory = &mut config.mem_overlaybd_config;
             let path = &memory.image_config_path;
             let mut image = overlaybd::config::load_image_config(path)?;
-            assert_eq!(image.lowers.len(), 1);
+            assert_eq!(image.lowers.len(), expected_layers);
             image.lowers.resize(
                 overlaybd::index_file::MAX_STACK_LAYERS,
-                image.lowers[0].clone(),
+                image.lowers.last().unwrap().clone(),
             );
             fs::write(path, serde_json::to_vec(&image)?)?;
             let layers = memory
                 .layers
                 .as_mut()
                 .context("paused memory layer chain")?;
-            assert_eq!(layers.layers.len(), 1);
+            assert_eq!(layers.layers.len(), expected_layers);
             layers.layers.resize(
                 overlaybd::index_file::MAX_STACK_LAYERS,
-                layers.layers[0].clone(),
+                layers.layers.last().unwrap().clone(),
             );
             state = FirecrackerPausedState::new(config);
         }
@@ -897,7 +934,7 @@ async fn snapshot_chain_survives_after_parent_snapshot_handle_is_dropped() -> Re
     );
 
     // Drop first snapshot handle — second snapshot's layers should still be valid.
-    drop(first_snapshot);
+    wait_for_startup_recording(first_snapshot).await?;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while first_snapshot_dir.exists() {
             tokio::task::yield_now().await;
@@ -945,7 +982,7 @@ async fn snapshot_chain_survives_after_parent_snapshot_handle_is_dropped() -> Re
         assert_no_lower_paths_under(paths, &second_snapshot_dir, "independent captured snapshot");
         assert!(paths.iter().all(|path| path.exists()));
     }
-    drop(second_snapshot);
+    wait_for_startup_recording(second_snapshot).await?;
     let mut resumed_from_dir = FirecrackerSandbox::from_snapshot_files(
         Arc::clone(&dir_snapshot),
         agentenv::sandbox::FirecrackerCommonConfig::from_global_config()?,
@@ -955,7 +992,7 @@ async fn snapshot_chain_survives_after_parent_snapshot_handle_is_dropped() -> Re
     resumed_from_dir.start().await?;
     verify_disk_marker(&mut resumed_from_dir).await?;
     resumed_from_dir.stop().await?;
-    Ok(())
+    wait_for_startup_recording(dir_snapshot).await
 }
 
 /// Verify multiple resumes from the same snapshot each get independent writable
@@ -1022,9 +1059,10 @@ async fn multiple_resumes_have_independent_disk_state() -> Result<()> {
         sandbox.start().await?;
         verify_disk_marker(&mut sandbox).await?;
         sandbox.stop().await?;
+        wait_for_startup_recording(snap).await?;
     }
 
-    Ok(())
+    wait_for_startup_recording(snapshot).await
 }
 
 /// Runs a connectivity probe, retrying expected successes so transient public
@@ -1157,7 +1195,7 @@ async fn microvm_can_access_internet() -> Result<()> {
     test_network(&mut resumed_sandbox, true).await?;
     resumed_sandbox.stop().await?;
 
-    Ok(())
+    wait_for_startup_recording(snapshot).await
 }
 
 /// Checks that `/etc/hosts` alone maps the guest hostname to the address the
@@ -1206,7 +1244,7 @@ async fn guest_hostname_resolves_without_dns() -> Result<()> {
     assert_hostname_resolves_from_hosts_file(&mut resumed_sandbox).await?;
     resumed_sandbox.stop().await?;
 
-    Ok(())
+    wait_for_startup_recording(snapshot).await
 }
 
 /// Points the guest resolver at an explicit address.

@@ -12,6 +12,8 @@ import (
 	schedulerv1 "agentenv/services/api/proto"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // teamKeyAnswers is how a runtime node answers /internal/auth in these tests.
@@ -44,11 +46,8 @@ func newAuthNode(t *testing.T, answer func(key string) (int, string)) (stubSched
 	}))
 	t.Cleanup(node.Close)
 	return stubSchedulerClient{
-		scheduleFunc: func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
-			if !req.GetSandboxAgnostic() {
-				t.Error("a key lookup must not spend sandbox placement quota")
-			}
-			return &schedulerv1.ScheduleResponse{Node: &schedulerv1.Node{NodeId: "node-a", Endpoint: node.URL}}, nil
+		getAuthNodeFunc: func(context.Context, *schedulerv1.GetAuthNodeRequest, ...grpc.CallOption) (*schedulerv1.GetAuthNodeResponse, error) {
+			return &schedulerv1.GetAuthNodeResponse{Node: &schedulerv1.Node{NodeId: "node-a", Endpoint: node.URL}}, nil
 		},
 	}, &requests
 }
@@ -149,6 +148,7 @@ func TestControlPlaneStatusForTeamKeys(t *testing.T) {
 		{"/sandboxes", headerAPIKey, "unknown-key", http.StatusUnauthorized},
 		{"/sandboxes", headerAPIKey, "banned-key", http.StatusForbidden},
 		{"/nodes", headerAPIKey, "team-key", http.StatusForbidden},
+		{"/nodes/node-a/sandboxes", headerAPIKey, "team-key", http.StatusForbidden},
 		{"/unstable/admin/teams", headerAPIKey, "team-key", http.StatusForbidden},
 		{"/admin/teams/2/api-keys", headerAPIKey, "team-key", http.StatusForbidden},
 		{"/unstable/admin/teams/2", headerAPIKey, "team-key", http.StatusForbidden},
@@ -158,6 +158,7 @@ func TestControlPlaneStatusForTeamKeys(t *testing.T) {
 		{"/nodes%20", headerAPIKey, "team-key", 0},
 		{"//nodes/node-a", headerAPIKey, "team-key", 0},
 		{"/nodes", headerAPIKey, "admins-key", 0},
+		{"/nodes/node-a/sandboxes", headerAPIKey, "admins-key", 0},
 		{"/unstable/admin/teams", headerAPIKey, "admins-key", 0},
 		{"/admin/teams/2/api-keys", headerAPIKey, "admins-key", 0},
 		{"/unstable/admin/teams/2", headerAPIKey, "admins-key", 0},
@@ -178,9 +179,61 @@ func TestControlPlaneStatusForTeamKeys(t *testing.T) {
 	}
 }
 
+func TestTeamKeyLookupFallsBackOnlyForLegacyScheduler(t *testing.T) {
+	unsupported := status.Error(codes.Unimplemented, "unknown method")
+	unavailable := status.Error(codes.Unavailable, "no nodes")
+	timeout := status.Error(codes.DeadlineExceeded, "timeout")
+	denied := status.Error(codes.PermissionDenied, "denied")
+	for _, tc := range []struct {
+		name          string
+		authErr       error
+		scheduleErr   error
+		wantSchedules int
+		wantErr       error
+	}{
+		{"supported", nil, nil, 0, nil},
+		{"legacy", unsupported, nil, 1, nil},
+		{"legacy without active nodes", unsupported, unavailable, 1, unavailable},
+		{"unavailable", unavailable, nil, 0, unavailable},
+		{"timeout", timeout, nil, 0, timeout},
+		{"denied", denied, nil, 0, denied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var scheduler stubSchedulerClient
+			node := &schedulerv1.Node{NodeId: "node-a"}
+			var lookups, schedules int
+			scheduler.getAuthNodeFunc = func(context.Context, *schedulerv1.GetAuthNodeRequest, ...grpc.CallOption) (*schedulerv1.GetAuthNodeResponse, error) {
+				lookups++
+				if tc.authErr != nil {
+					return nil, tc.authErr
+				}
+				return &schedulerv1.GetAuthNodeResponse{Node: node}, nil
+			}
+			scheduler.scheduleFunc = func(_ context.Context, req *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+				schedules++
+				if !req.GetSandboxAgnostic() || req.GetHint() != nil {
+					t.Fatalf("unexpected legacy schedule request: %v", req)
+				}
+				if tc.scheduleErr != nil {
+					return nil, tc.scheduleErr
+				}
+				return &schedulerv1.ScheduleResponse{Node: node}, nil
+			}
+			s := newTestServer(t, scheduler, time.Second, 1024)
+			got, err := s.selectAuthNode(context.Background())
+			if !errors.Is(err, tc.wantErr) || (err == nil && got != node) {
+				t.Fatalf("selectAuthNode returned %v, %v", got, err)
+			}
+			if lookups != 1 || schedules != tc.wantSchedules {
+				t.Fatalf("GetAuthNode calls %d, Schedule calls %d", lookups, schedules)
+			}
+		})
+	}
+}
+
 func TestControlPlaneStatusBoundsTeamKeyLookup(t *testing.T) {
 	s := newTestServer(t, stubSchedulerClient{
-		scheduleFunc: func(ctx context.Context, _ *schedulerv1.ScheduleRequest, _ ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+		getAuthNodeFunc: func(ctx context.Context, _ *schedulerv1.GetAuthNodeRequest, _ ...grpc.CallOption) (*schedulerv1.GetAuthNodeResponse, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		},
@@ -216,7 +269,7 @@ func TestTeamKeysNeedANodeAnswer(t *testing.T) {
 		})
 	}
 
-	// Without an active node only the admin key can be checked.
+	// Without any available runtime only the deployment key can be checked.
 	s := newTestServer(t, stubSchedulerClient{}, time.Second, 1024)
 	if got := s.controlPlaneStatus(teamKeyRequest("/sandboxes", headerAPIKey, "team-key")); got != http.StatusServiceUnavailable {
 		t.Errorf("no active node: status %d, want 503", got)

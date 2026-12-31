@@ -39,6 +39,8 @@ func adminTestServer(t *testing.T, wantKey string, nodeJSON, sandboxesJSON strin
 }
 
 const adminNodeFixture = `[{
+  "status": "draining",
+  "statusChangedAt": "2025-01-01T00:00:00.123456Z",
   "version": "0.2.0",
   "commit": "abc123",
   "id": "node-a",
@@ -67,7 +69,7 @@ const adminSandboxesFixture = `[{"sandboxID": "sbx-1"}, {"sandboxID": "sbx-2"}]`
 
 func TestAdminSnapshotFetcherAssemblesHeartbeatShape(t *testing.T) {
 	srv := adminTestServer(t, "secret", adminNodeFixture, adminSandboxesFixture)
-	fetch := NewAdminSnapshotFetcher("secret")
+	fetch := NewAdminSnapshotFetcher("secret", NewAtomicNodeRegistry(nil, 0))
 
 	req, _, err := fetch(context.Background(), Node{ID: "node-a", Endpoint: srv.URL})
 	if err != nil {
@@ -80,6 +82,9 @@ func TestAdminSnapshotFetcherAssemblesHeartbeatShape(t *testing.T) {
 	snap := req.GetSnapshot()
 	if snap == nil {
 		t.Fatal("snapshot must be populated")
+	}
+	if snap.GetStatus() != statusDraining || snap.GetStatusChangedAtUnixMs() != 1735689600123 {
+		t.Fatalf("status mapping wrong: %v", snap)
 	}
 	if snap.GetAllocatedCpu() != 4 || snap.GetCpuPercent() != 55 || snap.GetSandboxCount() != 2 {
 		t.Fatalf("metrics mapping wrong: %+v", snap)
@@ -127,7 +132,7 @@ const adminParityNodeFixture = `[{
 // the pull keeps (p2pEndpoint, cpuConfigJSON), it maps them through.
 func TestAdminSnapshotFetcherParityFields(t *testing.T) {
 	srv := adminTestServer(t, "", adminParityNodeFixture, "[]")
-	fetch := NewAdminSnapshotFetcher("")
+	fetch := NewAdminSnapshotFetcher("", NewAtomicNodeRegistry(nil, 0))
 
 	req, _, err := fetch(context.Background(), Node{ID: "node-a", Endpoint: srv.URL})
 	if err != nil {
@@ -143,7 +148,7 @@ func TestAdminSnapshotFetcherParityFields(t *testing.T) {
 
 func TestAdminSnapshotFetcherAuthFailure(t *testing.T) {
 	srv := adminTestServer(t, "secret", adminNodeFixture, adminSandboxesFixture)
-	fetch := NewAdminSnapshotFetcher("wrong-key")
+	fetch := NewAdminSnapshotFetcher("wrong-key", NewAtomicNodeRegistry(nil, 0))
 
 	if _, _, err := fetch(context.Background(), Node{ID: "node-a", Endpoint: srv.URL}); err == nil {
 		t.Fatal("fetch with a wrong key must fail")
@@ -152,9 +157,9 @@ func TestAdminSnapshotFetcherAuthFailure(t *testing.T) {
 
 func TestAdminSnapshotFetcherHeartbeatIngestCompatibility(t *testing.T) {
 	srv := adminTestServer(t, "", adminNodeFixture, adminSandboxesFixture)
-	fetch := NewAdminSnapshotFetcher("")
-
 	svc, registry, store := newTestService(t, []string{"node-a"})
+	fetch := NewAdminSnapshotFetcher("", registry)
+
 	req, fetchedAt, err := fetch(context.Background(), Node{ID: "node-a", Endpoint: srv.URL})
 	if err != nil {
 		t.Fatalf("fetch failed: %v", err)
@@ -169,6 +174,67 @@ func TestAdminSnapshotFetcherHeartbeatIngestCompatibility(t *testing.T) {
 	// heartbeats, so nothing may be written to the store here.
 	if _, ok, err := store.Get("sbx-1", time.Now()); err != nil || ok {
 		t.Fatalf("pull-ingest must not touch bindings: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestAdminSnapshotFetcherStatusSync(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		writeDuringPull bool
+		replaced        bool
+		want            schedulerv1.NodeStatus
+	}{
+		{name: "pull after write", want: statusDraining},
+		{name: "write during pull", writeDuringPull: true, want: statusReady},
+		{name: "replacement instance", replaced: true, want: statusDraining},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			svc, registry := statusService(t, mux.ServeHTTP)
+			if !tc.replaced {
+				// Match the instance in adminNodeFixture.
+				registerObservedNodeForTest(t, svc, "node-a", "inst-1")
+			}
+			mux.HandleFunc("POST /nodes/node-a", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			})
+			setReady := func() error {
+				_, err := svc.SetNodeStatus(statusContext(), &schedulerv1.SetNodeStatusRequest{NodeId: "node-a", Status: statusReady})
+				return err
+			}
+			mux.HandleFunc("GET /nodes", func(w http.ResponseWriter, _ *http.Request) {
+				// Complete another write before returning the older draining sample.
+				if tc.writeDuringPull {
+					if err := setReady(); err != nil {
+						t.Error(err)
+					}
+				}
+				_, _ = w.Write([]byte(adminNodeFixture))
+			})
+
+			fetch := NewAdminSnapshotFetcher("", registry)
+			if err := setReady(); err != nil {
+				t.Fatal(err)
+			}
+			wantToken := registry.statusSync("node-a").token
+			if wantToken == "" {
+				t.Fatal("status write did not issue a token")
+			}
+			if tc.replaced {
+				wantToken = ""
+			}
+			req, fetchedAt, err := fetch(context.Background(), registry.Snapshot(true)[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.GetStatusSyncToken() != wantToken {
+				t.Fatal("pull must carry the pre-GET token only for the same instance")
+			}
+			if _, err := svc.ingestNodeReport(req, fetchedAt, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			checkAdmission(t, svc, tc.want)
+		})
 	}
 }
 

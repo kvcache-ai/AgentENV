@@ -101,11 +101,22 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 	}
 
 	descending := true
+	var limit *int
+	var cursor *clusterListCursor
 	if r.URL.Path == "/v2/sandboxes" {
-		var err error
 		descending, err = parseClusterListOrder(r)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("invalid order: %v", err), http.StatusBadRequest)
+			return
+		}
+		limit, err = parseClusterListLimit(r)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid limit: %v", err), http.StatusBadRequest)
+			return
+		}
+		cursor, err = parseClusterListNextToken(r.URL.Query().Get("nextToken"), descending)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid next token: %v", err), http.StatusBadRequest)
 			return
 		}
 	}
@@ -151,17 +162,7 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 		return
 	}
 
-	limit, err := parseClusterListLimit(r)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid limit: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	page, nextToken, err := paginateListedSandboxes(items, r.URL.Query().Get("nextToken"), limit, descending)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid next token: %v", err), http.StatusBadRequest)
-		return
-	}
+	page, nextToken := paginateListedSandboxes(items, cursor, limit, descending)
 	if nextToken != "" {
 		w.Header().Set("x-next-token", nextToken)
 	}
@@ -364,6 +365,9 @@ func parseClusterListLimit(r *http.Request) (*int, error) {
 	if err != nil {
 		return nil, err
 	}
+	if limit < 1 || limit > 100 {
+		return nil, fmt.Errorf("must be between 1 and 100")
+	}
 	return &limit, nil
 }
 
@@ -427,74 +431,80 @@ func dedupListedSandboxes(items []listedSandbox) []listedSandbox {
 	return deduped
 }
 
-func paginateListedSandboxes(items []listedSandbox, nextToken string, limit *int, descending bool) ([]listedSandbox, string, error) {
-	cursorTime, cursorID, err := parseClusterListNextToken(nextToken, descending)
-	if err != nil {
-		return nil, "", err
+type clusterListCursor struct {
+	startedAt time.Time
+	sandboxID string
+}
+
+func paginateListedSandboxes(items []listedSandbox, cursor *clusterListCursor, limit *int, descending bool) ([]listedSandbox, string) {
+	// Choose the first page's time boundary after the node requests finish.
+	if cursor == nil {
+		if descending {
+			cursor = &clusterListCursor{time.Now(), maxCursorSandboxID}
+		} else {
+			cursor = &clusterListCursor{time.Unix(0, 0).UTC(), "00000000-0000-0000-0000-000000000000"}
+		}
 	}
 
 	page := make([]listedSandbox, 0, len(items))
 	for _, item := range items {
-		pastCursor := item.startedAt.Before(cursorTime)
-		pastID := item.sandboxID > cursorID
+		pastCursor := item.startedAt.Before(cursor.startedAt)
+		pastID := item.sandboxID > cursor.sandboxID
 		if !descending {
-			pastCursor = item.startedAt.After(cursorTime)
-			pastID = item.sandboxID < cursorID
+			pastCursor = item.startedAt.After(cursor.startedAt)
+			pastID = item.sandboxID < cursor.sandboxID
 		}
-		if pastCursor || (item.startedAt.Equal(cursorTime) && pastID) {
+		if pastCursor || (item.startedAt.Equal(cursor.startedAt) && pastID) {
 			page = append(page, item)
 		}
 	}
 
 	if limit == nil || *limit >= len(page) {
-		return page, "", nil
+		return page, ""
 	}
 	if *limit <= 0 {
-		return page[:0], "", nil
+		return page[:0], ""
 	}
 	// Like the node API, issue a next token only when more items remain.
 	page = page[:*limit]
-	return page, encodeClusterListToken(page[len(page)-1], descending), nil
+	return page, encodeClusterListToken(page[len(page)-1], descending)
 }
 
-func parseClusterListNextToken(token string, descending bool) (time.Time, string, error) {
+func parseClusterListNextToken(token string, descending bool) (*clusterListCursor, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
-		if descending {
-			return time.Now(), maxCursorSandboxID, nil
-		}
-		return time.Unix(0, 0).UTC(), "00000000-0000-0000-0000-000000000000", nil
+		return nil, nil
 	}
 
 	decoded, err := base64.URLEncoding.DecodeString(token)
 	if err != nil {
-		return time.Time{}, "", fmt.Errorf("error decoding cursor: %w", err)
+		return nil, fmt.Errorf("error decoding cursor: %w", err)
 	}
 
 	parts := strings.Split(string(decoded), "__")
 	if len(parts) != 2 && len(parts) != 3 {
-		return time.Time{}, "", fmt.Errorf("invalid cursor format")
+		return nil, fmt.Errorf("invalid cursor format")
 	}
 	tokenDescending := true
 	if len(parts) == 3 {
 		if parts[2] != "asc" {
-			return time.Time{}, "", fmt.Errorf("invalid cursor direction: %s", parts[2])
+			return nil, fmt.Errorf("invalid cursor direction: %s", parts[2])
 		}
 		tokenDescending = false
 	}
 	if tokenDescending != descending {
-		return time.Time{}, "", fmt.Errorf("cursor order does not match request")
+		return nil, fmt.Errorf("cursor order does not match request")
 	}
 
 	cursorTime, err := time.Parse(time.RFC3339Nano, parts[0])
 	if err != nil {
-		return time.Time{}, "", fmt.Errorf("invalid timestamp format in cursor: %w", err)
+		return nil, fmt.Errorf("invalid timestamp format in cursor: %w", err)
 	}
 	if !isValidSandboxID(parts[1]) {
-		return time.Time{}, "", fmt.Errorf("invalid sandbox id in cursor: %s", parts[1])
+		return nil, fmt.Errorf("invalid sandbox id in cursor: %s", parts[1])
 	}
 
-	return cursorTime.UTC(), parts[1], nil
+	return &clusterListCursor{cursorTime.UTC(), parts[1]}, nil
 }
 
 func encodeClusterListToken(last listedSandbox, descending bool) string {

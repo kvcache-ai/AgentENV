@@ -453,7 +453,7 @@ pub struct SnapshotConfig {
 /// shared layers. Runs only on processes hosting an embedded metadata server.
 #[derive(Debug, Config, Clone)]
 pub struct SnapshotGcConfig {
-    #[config(default = false, env = "AENV_SNAPSHOT_GC_ENABLED")]
+    #[config(default = true, env = "AENV_SNAPSHOT_GC_ENABLED")]
     pub enabled: bool,
     #[config(default = 300u64, env = "AENV_SNAPSHOT_GC_INTERVAL_SECS")]
     pub interval_secs: u64,
@@ -539,14 +539,14 @@ pub enum OssAddressingStyle {
     Virtual,
 }
 
-/// Publish-time startup memory manifest (OSS backend only). Records the
+/// Startup memory manifest for OSS and POSIX snapshots. Records the
 /// pages touched during a short local re-resume at capture, uploads a tiny
 /// v4 page manifest in first-touch order, and prefetches the listed
 /// positions concurrently on cold resume. Pages not yet prefetched fall back
 /// to the normal OverlayBD demand path immediately.
 #[derive(Debug, Config, Clone)]
 pub struct SnapshotStartupPackConfig {
-    #[config(default = false)]
+    #[config(default = true)]
     pub enabled: bool,
     /// Minimum observation window after the recording device's first read.
     #[config(default = 200u64)]
@@ -569,7 +569,7 @@ pub struct SnapshotStartupPackConfig {
     /// recording): register the manifest's layers with the shared layer cache
     /// and prefetch their listed blocks. Legacy v1/v2 records and missing
     /// descriptors always fall back to plain on-demand resume.
-    #[config(default = false)]
+    #[config(default = true)]
     pub consume_enabled: bool,
     /// Hard bound on a manifest's queueing plus download time; an overdue
     /// manifest fails and resume proceeds on-demand.
@@ -746,10 +746,9 @@ pub struct MemorySnapshotConfig {
     /// pause write a sparse upper and do not use it.
     #[config(default = 4usize)]
     pub capture_concurrency: usize,
-    /// Enable opt-in incremental dirty-memory CLEAR (`PUT /vm/dirty-memory-ranges/clear`)
+    /// Enable incremental dirty-memory CLEAR (`PUT /vm/dirty-memory-ranges/clear`)
     /// for memory snapshots when `track_dirty_pages` is enabled.
-    /// Default: false; set the environment variable to true to enable.
-    #[config(env = "AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES", default = false)]
+    #[config(env = "AGENTENV_MEMORY_SNAPSHOT_CLEAR_DIRTY_PAGES", default = true)]
     pub clear_dirty_pages: bool,
     /// Maximum overlap fraction in `(0.0, 1.0]` with the previous cleared
     /// capture before skipping one incremental CLEAR.
@@ -1996,9 +1995,11 @@ mod tests {
             &node_cfg,
             "home_path = \"./state\"\n\
              [database]\nurl = \"http://agentenv-metadata:9230\"\n\
+             [snapshot.gc]\nenabled = false\n\
              [backend.posix_fs]\nsnapshot_store = \"$AENV_HOME/store\"\n",
         )?;
         let storage_cfg = ConfigManager::load_unvalidated_with_env(&node_cfg, true, None)?;
+        assert!(!storage_cfg.snapshot.gc.enabled);
         assert_eq!(
             storage_cfg
                 .backend
@@ -2012,6 +2013,7 @@ mod tests {
         std::fs::write(&minimal_posix_cfg, "home_path = \"./state\"\n")?;
         let minimal_storage =
             ConfigManager::load_unvalidated_with_env(&minimal_posix_cfg, true, None)?;
+        assert!(minimal_storage.snapshot.gc.enabled);
         assert_eq!(
             minimal_storage
                 .backend
@@ -2225,6 +2227,36 @@ mod tests {
             "config/default.toml and the #[config(default)] values in src/cfg.rs drifted; \
              update one to match the other, or INTENTIONAL if the difference is deliberate"
         );
+    }
+
+    #[test]
+    fn snapshot_memory_defaults_allow_independent_opt_outs() -> Result<()> {
+        let load = |contents: &str| -> Result<AppConfig> {
+            ConfigManager::build_config(
+                None,
+                Some(toml::from_str(contents)?),
+                Path::new("."),
+                Path::new("config.toml"),
+            )
+        };
+
+        let defaults = load("")?;
+        assert!(defaults.snapshot.memory_startup_pack.enabled);
+        assert!(defaults.snapshot.memory_startup_pack.consume_enabled);
+        assert!(defaults.memory_snapshot.clear_dirty_pages);
+
+        let record_only = load("[snapshot.memory_startup_pack]\nconsume_enabled = false")?;
+        assert!(record_only.snapshot.memory_startup_pack.enabled);
+        assert!(!record_only.snapshot.memory_startup_pack.consume_enabled);
+
+        let consume_only = load(
+            "[snapshot.memory_startup_pack]\nenabled = false\n\
+             [memory_snapshot]\nclear_dirty_pages = false",
+        )?;
+        assert!(!consume_only.snapshot.memory_startup_pack.enabled);
+        assert!(consume_only.snapshot.memory_startup_pack.consume_enabled);
+        assert!(!consume_only.memory_snapshot.clear_dirty_pages);
+        Ok(())
     }
 
     #[test]

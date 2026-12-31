@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"strings"
 	"time"
 
@@ -124,7 +123,15 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 	// shared snapshot repository) carry no placement signal: pick a random
 	// active node directly, skipping placement filters.
 	if req.GetSandboxAgnostic() {
-		return s.scheduleSandboxAgnostic()
+		node, ok := s.nodes.RandomHealthyNode(s.now(), false, s.eligibleNode)
+		if !ok {
+			return nil, status.Error(codes.Unavailable, "no nodes available")
+		}
+		s.logger.Debug("scheduler selected node for sandbox-agnostic request",
+			zap.String("node_id", node.ID),
+			zap.String("endpoint", node.Endpoint),
+		)
+		return &schedulerv1.ScheduleResponse{Node: node.ToProto()}, nil
 	}
 
 	hint := req.GetHint()
@@ -186,7 +193,7 @@ func (s *Service) eligibleSchedulingNodes(labels map[string]string) (candidates,
 	return candidates, FilterByResourceLimit(candidates, s.resourceLimit)
 }
 
-// filterFreshObservations applies the fresh-observations-only rule (#259):
+// eligibleNode applies the fresh-observations-only rule (#259):
 // a node that was known at leadership acquisition is a scheduling candidate
 // only once it has reported — a timer alone must not readmit a node whose
 // reporter is still backing off (#341 review). A process acquires leadership
@@ -194,23 +201,22 @@ func (s *Service) eligibleSchedulingNodes(labels map[string]string) (candidates,
 // leader is post-acquisition by construction and "observed" already implies
 // "fresh" (#341 review, yingdi-shan). Nodes that joined after the
 // acquisition are not in the recovery-pending set and keep the
-// steady-state fail-open behaviour; with leader election disabled
-// everything passes.
+// steady-state fail-open behaviour. With leader election disabled, everything passes.
+func (s *Service) eligibleNode(nodeID string, observed bool) bool {
+	return observed || s.leadership == nil || !s.leadership.RecoveryPending(nodeID)
+}
+
 func (s *Service) filterFreshObservations(rich []RichNode) []RichNode {
 	if s.leadership == nil {
 		return rich
 	}
 	fresh := make([]RichNode, 0, len(rich))
 	for _, n := range rich {
-		if n.Snapshot != nil || !s.awaitingObservation(n.Node.ID) {
+		if s.eligibleNode(n.Node.ID, n.Snapshot != nil) {
 			fresh = append(fresh, n)
 		}
 	}
 	return fresh
-}
-
-func (s *Service) awaitingObservation(nodeID string) bool {
-	return s.leadership != nil && s.leadership.RecoveryPending(nodeID)
 }
 
 // inRecoveryWindow reports whether the recovery window following leadership
@@ -219,30 +225,12 @@ func (s *Service) inRecoveryWindow() bool {
 	return s.leadership != nil && s.leadership.InRecoveryWindow(s.now())
 }
 
-// scheduleSandboxAgnostic handles Schedule requests flagged as
-// sandbox-agnostic: it returns a random active (non-lingering) node without
-// applying placement filters.
-func (s *Service) scheduleSandboxAgnostic() (*schedulerv1.ScheduleResponse, error) {
-	nodes := s.nodes.Snapshot( /* allowLingering */ false)
-	if s.leadership != nil {
-		ready := nodes[:0]
-		for _, node := range nodes {
-			if !s.awaitingObservation(node.ID) || s.nodes.SchedulingSnapshot(node.ID) != nil {
-				ready = append(ready, node)
-			}
-		}
-		nodes = ready
+func (s *Service) GetAuthNode(_ context.Context, _ *schedulerv1.GetAuthNodeRequest) (*schedulerv1.GetAuthNodeResponse, error) {
+	node, ok := s.nodes.RandomHealthyNode(s.now(), true, s.eligibleNode)
+	if !ok {
+		return nil, status.Error(codes.Unavailable, "no nodes available for authentication")
 	}
-	if len(nodes) == 0 {
-		return nil, status.Error(codes.Unavailable, "no nodes available")
-	}
-	node := nodes[rand.Intn(len(nodes))]
-	s.logger.Debug("scheduler selected random active node for sandbox-agnostic request",
-		zap.String("node_id", node.ID),
-		zap.String("endpoint", node.Endpoint),
-		zap.Int("active_nodes", len(nodes)),
-	)
-	return &schedulerv1.ScheduleResponse{Node: node.ToProto()}, nil
+	return &schedulerv1.GetAuthNodeResponse{Node: node.ToProto()}, nil
 }
 
 // summarizeScheduleHint renders a compact, log-friendly description of a
@@ -403,6 +391,7 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 	}
 	return &schedulerv1.HeartbeatResponse{
 		CpuConfigJson:    cpuConfigJSON,
+		StatusSyncToken:  s.nodes.statusSync(req.GetNodeId()).tokenFor(req.GetServiceInstanceId()),
 		RequestCpuConfig: requestCPUConfig,
 	}, nil
 }
@@ -439,7 +428,7 @@ func (s *Service) refreshObservedNodesMetrics(now time.Time) {
 }
 
 func (s *Service) ListObservedNodes(_ context.Context, req *schedulerv1.ListObservedNodesRequest) (*schedulerv1.ListObservedNodesResponse, error) {
-	nodes := s.nodes.ListObserved(req.GetClusterId(), time.Now())
+	nodes := s.nodes.ListObserved(req.GetClusterId(), s.now())
 	// ListObserved returns deep copies. Keep the host configs in the registry
 	// for CPU intersections and GetNode, but omit them from the bulk response.
 	for _, node := range nodes {

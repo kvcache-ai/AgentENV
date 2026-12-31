@@ -2066,6 +2066,21 @@ mod tests {
         )
     }
 
+    async fn post_node_status(app: &axum::Router, key: &str) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::post("/nodes/node-a")
+                    .header(header::HOST, "localhost")
+                    .header(API_KEY_HEADER, key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"status":"draining"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
     async fn control_plane_request(
         app: &axum::Router,
         method: Method,
@@ -2463,12 +2478,14 @@ mod tests {
         }
 
         let app = server::new(Arc::clone(&api));
+        assert_eq!(post_node_status(&app, &raw).await, StatusCode::FORBIDDEN);
         assert_eq!(
             get_status(&app, "/nonexistent/path", &[(API_KEY_HEADER, raw.as_str())]).await,
             StatusCode::NOT_FOUND
         );
         for path in [
             "/nodes",
+            "/nodes/node-a/sandboxes",
             "/unstable/admin/teams",
             "/admin/teams/1/api-keys",
             "/unstable/admin/teams/1",
@@ -2597,6 +2614,8 @@ mod tests {
         assert_eq!((acting.team, acting.admin), (other.team_ref(), true));
 
         let app = server::new(Arc::clone(&api));
+        // An admin team's request reaches the handler. This fixture has no node.
+        assert_eq!(post_node_status(&app, &raw).await, StatusCode::NOT_FOUND);
         assert!(!matches!(
             get_status(&app, "/nodes", &[(API_KEY_HEADER, raw.as_str())]).await,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN

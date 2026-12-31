@@ -1,3 +1,6 @@
+use super::remote_path::{
+    join_remote_component, normalize_remote_path, remote_file_name, require_absolute_remote_path,
+};
 use crate::client::files::TRANSFER_IDLE_TIMEOUT;
 use crate::client::{files::EnvdFilesClient, Client};
 use crate::progress::TransferProgress;
@@ -182,18 +185,6 @@ fn path_ends_with_separator(path: &Path) -> bool {
         .is_some_and(|byte| std::path::is_separator(char::from(*byte)))
 }
 
-fn remote_file_name(remote_path: &str) -> Result<&str> {
-    let remote_path = remote_path.trim_end_matches('/');
-    if remote_path.is_empty() {
-        bail!("remote source must include a file or directory name");
-    }
-    remote_path
-        .rsplit('/')
-        .next()
-        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-        .context("remote source must include a valid file or directory name")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteEntryKind {
     Directory,
@@ -212,15 +203,16 @@ async fn collect_remote_directory(
     files: &EnvdFilesClient,
     remote_root: &str,
 ) -> Result<Vec<RemoteEntry>> {
-    let remote_root = normalize_remote_path(remote_root);
-    let mut pending = vec![(remote_root.clone(), PathBuf::new())];
+    let mut pending = vec![(
+        normalize_remote_path(remote_root).to_owned(),
+        PathBuf::new(),
+    )];
     let mut entries = Vec::new();
 
     while let Some((directory, relative_directory)) = pending.pop() {
         let children = files.list_dir(&directory).await?;
         for child in children {
-            validate_remote_entry_name(&child.name)?;
-            let remote_path = join_remote_component(&directory, &child.name);
+            let remote_path = join_remote_component(&directory, &child.name)?;
             let relative = relative_directory.join(&child.name);
             validate_relative_path(&relative)?;
             let kind = if child.r#type == FileType::Directory as i32 {
@@ -437,39 +429,6 @@ where
     }
 }
 
-fn require_absolute_remote_path(path: &str) -> Result<()> {
-    if !path.starts_with('/') {
-        bail!("directory transfers require an absolute remote path: {path}");
-    }
-    if path.split('/').any(|component| component == "..") {
-        bail!("remote path must not contain '..': {path}");
-    }
-    Ok(())
-}
-
-fn normalize_remote_path(path: &str) -> String {
-    if path == "/" {
-        "/".to_string()
-    } else {
-        path.trim_end_matches('/').to_string()
-    }
-}
-
-fn join_remote_component(base: &str, component: &str) -> String {
-    if base == "/" {
-        format!("/{component}")
-    } else {
-        format!("{base}/{component}")
-    }
-}
-
-fn validate_remote_entry_name(name: &str) -> Result<()> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-        bail!("invalid remote directory entry name: {name:?}");
-    }
-    Ok(())
-}
-
 fn validate_relative_path(path: &Path) -> Result<()> {
     if path
         .components()
@@ -492,6 +451,22 @@ mod tests {
             resolve_local_root("/workspace/project", None).unwrap(),
             PathBuf::from("./project")
         );
+    }
+
+    #[test]
+    fn windows_download_uses_just_the_guest_basename() {
+        let temp = TempDir::new().unwrap();
+        for path in [
+            r"C:\work\report.txt",
+            r"d:/work\report.txt",
+            r"C:\work\report.txt\",
+        ] {
+            assert_eq!(
+                resolve_local_root(path, Some(temp.path())).unwrap(),
+                temp.path().join("report.txt")
+            );
+        }
+        assert!(resolve_local_root(r"C:\work\..", None).is_err());
     }
 
     #[test]

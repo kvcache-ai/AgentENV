@@ -53,8 +53,9 @@ server snapshot import --all --dry-run
 server snapshot import --all --skip-local
 ```
 
-Deleting a snapshot retires it in SQL and releases its alias; `gc` reclaims
-unpinned retired artifacts and unreferenced `managed-layers/`. For standalone
-OCI disk export, use `aenv-snapshot-image` ([Use a Snapshot Rootfs as an OCI Image](use.md));
-for full upgrade and GC details, see
-[Snapshot Metadata & Multi-Node Storage](../../deployment/snapshot-metadata.md).
+Deleting a snapshot retires it in SQL and releases its alias. Background GC is
+enabled by default and automatically reclaims unpinned retired artifacts and
+unreferenced `managed-layers/`; run `server snapshot gc --limit 64` to trigger a
+sweep immediately. For standalone OCI disk export, use `aenv-snapshot-image`
+([Use a Snapshot Rootfs as an OCI Image](use.md)); for full upgrade and GC
+details, see [Snapshot Metadata & Multi-Node Storage](../../deployment/snapshot-metadata.md).

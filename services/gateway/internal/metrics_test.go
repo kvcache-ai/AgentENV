@@ -14,8 +14,9 @@ func TestGatewayRouteLabelIncludesV2Sandboxes(t *testing.T) {
 	}
 }
 
-func TestGatewayRouteLabelSandboxActions(t *testing.T) {
+func TestGatewayRouteLabelSandboxRoutes(t *testing.T) {
 	cases := map[string]string{
+		"/nodes/node-a/sandboxes":                "/nodes/{node_id}/sandboxes",
 		"/sandboxes/abc/pause":                   "/sandboxes/{sandbox_id}/pause",
 		"/sandboxes/abc/resume":                  "/sandboxes/{sandbox_id}/resume",
 		"/sandboxes/abc/fork":                    "/sandboxes/{sandbox_id}/fork",

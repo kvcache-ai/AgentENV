@@ -24,11 +24,14 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
 type stubSchedulerClient struct {
+	getAuthNodeFunc        func(context.Context, *schedulerv1.GetAuthNodeRequest, ...grpc.CallOption) (*schedulerv1.GetAuthNodeResponse, error)
+	setNodeStatusFunc      func(context.Context, *schedulerv1.SetNodeStatusRequest) error
 	scheduleFunc           func(context.Context, *schedulerv1.ScheduleRequest, ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error)
 	listNodesFunc          func(context.Context, *schedulerv1.ListNodesRequest, ...grpc.CallOption) (*schedulerv1.ListNodesResponse, error)
 	lookupNodeFunc         func(context.Context, *schedulerv1.LookupNodeRequest, ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error)
@@ -68,6 +71,13 @@ func (s stubSchedulerClient) Schedule(ctx context.Context, req *schedulerv1.Sche
 		return nil, fmt.Errorf("unexpected Schedule call")
 	}
 	return s.scheduleFunc(ctx, req, opts...)
+}
+
+func (s stubSchedulerClient) GetAuthNode(ctx context.Context, req *schedulerv1.GetAuthNodeRequest, opts ...grpc.CallOption) (*schedulerv1.GetAuthNodeResponse, error) {
+	if s.getAuthNodeFunc == nil {
+		return nil, fmt.Errorf("unexpected GetAuthNode call")
+	}
+	return s.getAuthNodeFunc(ctx, req, opts...)
 }
 
 func (s stubSchedulerClient) ListNodes(ctx context.Context, req *schedulerv1.ListNodesRequest, opts ...grpc.CallOption) (*schedulerv1.ListNodesResponse, error) {
@@ -138,6 +148,13 @@ func (s stubSchedulerClient) LookupP2PArtifact(ctx context.Context, req *schedul
 		return nil, fmt.Errorf("unexpected LookupP2PArtifact call")
 	}
 	return s.lookupP2pArtifactFunc(ctx, req, opts...)
+}
+
+func (s stubSchedulerClient) SetNodeStatus(ctx context.Context, req *schedulerv1.SetNodeStatusRequest, _ ...grpc.CallOption) (*schedulerv1.SetNodeStatusResponse, error) {
+	if s.setNodeStatusFunc == nil {
+		return nil, fmt.Errorf("unexpected SetNodeStatus call")
+	}
+	return &schedulerv1.SetNodeStatusResponse{}, s.setNodeStatusFunc(ctx, req)
 }
 
 func (s stubSchedulerClient) GetNode(ctx context.Context, req *schedulerv1.GetNodeRequest, opts ...grpc.CallOption) (*schedulerv1.GetNodeResponse, error) {
@@ -667,6 +684,9 @@ func TestNodeIDFromPath(t *testing.T) {
 		ok   bool
 	}{
 		{name: "node detail", path: "/nodes/node-a", want: "node-a", ok: true},
+		{name: "node sandboxes", path: "/nodes/node-a/sandboxes", want: "node-a", ok: true},
+		{name: "empty node", path: "/nodes//sandboxes", ok: false},
+		{name: "extra segment", path: "/nodes/node-a/extra/sandboxes", ok: false},
 		{name: "node detail trailing slash", path: "/nodes/node-a/", ok: false},
 		{name: "nodes list", path: "/nodes", ok: false},
 		{name: "nested path", path: "/nodes/node-a/extra", ok: false},
@@ -780,19 +800,21 @@ func TestHandleProxyReturnsAggregatedNodesFromScheduler(t *testing.T) {
 							CpuArchitecture: "x86_64",
 						},
 						Snapshot: &schedulerv1.NodeSnapshot{
-							Status:               schedulerv1.NodeStatus_NODE_STATUS_READY,
-							SandboxCount:         3,
-							SandboxStartingCount: 1,
-							AllocatedCpu:         4,
-							AllocatedMemoryBytes: 1024,
-							CpuPercent:           50,
-							CpuCount:             8,
-							MemoryUsedBytes:      2048,
-							MemoryTotalBytes:     4096,
-							CreateSuccesses:      9,
-							CreateFails:          2,
+							Status:                schedulerv1.NodeStatus_NODE_STATUS_READY,
+							StatusChangedAtUnixMs: 1735689600123,
+							SandboxCount:          3,
+							SandboxStartingCount:  1,
+							AllocatedCpu:          4,
+							AllocatedMemoryBytes:  1024,
+							CpuPercent:            50,
+							CpuCount:              8,
+							MemoryUsedBytes:       2048,
+							MemoryTotalBytes:      4096,
+							CreateSuccesses:       9,
+							CreateFails:           2,
 						},
 					},
+					{NodeId: "legacy", Snapshot: &schedulerv1.NodeSnapshot{Status: schedulerv1.NodeStatus_NODE_STATUS_READY}},
 				},
 			}, nil
 		},
@@ -812,8 +834,8 @@ func TestHandleProxyReturnsAggregatedNodesFromScheduler(t *testing.T) {
 		t.Fatalf("failed to decode response: %v", err)
 	}
 
-	if len(nodes) != 1 {
-		t.Fatalf("expected 1 node, got %d", len(nodes))
+	if len(nodes) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(nodes))
 	}
 
 	if got := nodes[0]["id"]; got != "node-a" {
@@ -823,11 +845,46 @@ func TestHandleProxyReturnsAggregatedNodesFromScheduler(t *testing.T) {
 	if got := nodes[0]["status"]; got != "ready" {
 		t.Fatalf("unexpected status field: %v", got)
 	}
+	if got := nodes[0]["statusChangedAt"]; got != "2025-01-01T00:00:00.123Z" {
+		t.Fatalf("unexpected statusChangedAt field: %v", got)
+	}
+	if _, ok := nodes[1]["statusChangedAt"]; ok {
+		t.Fatal("legacy scheduler response should not produce a synthetic timestamp")
+	}
 }
 
-func TestHandleProxyDirectForwardsNodeDetail(t *testing.T) {
+func TestNodeDetailForwardsRuntimeStatusAndMetrics(t *testing.T) {
+	const detail = `{"id":"node-a","status":"ready","statusChangedAt":"2025-01-01T00:00:00.123456Z","sandboxCount":3,"machineInfo":{"cpuConfigJSON":"{}"}}`
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/nodes/node-a" {
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/nodes/node-a?clusterID=cluster-1" {
+			t.Errorf("unexpected runtime request: %s %s", r.Method, r.URL.RequestURI())
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, detail)
+	}))
+	defer upstream.Close()
+
+	server := newTestServer(t, stubSchedulerClient{
+		getNodeFunc: func(_ context.Context, req *schedulerv1.GetNodeRequest, _ ...grpc.CallOption) (*schedulerv1.GetNodeResponse, error) {
+			if req.GetNodeId() != "node-a" || req.GetClusterId() != "cluster-1" {
+				t.Fatalf("unexpected GetNode: %v", req)
+			}
+			// Kubernetes can exclude a node that still reports ready locally.
+			return observedNodeResponse("node-a", upstream.URL, schedulerv1.NodeStatus_NODE_STATUS_LINGERING), nil
+		},
+	}, time.Second, 1024)
+	request := httptest.NewRequest(http.MethodGet, "/nodes/node-a?clusterID=cluster-1", nil)
+	response := httptest.NewRecorder()
+	authenticatedTestHandler(server).ServeHTTP(response, request)
+	if response.Code != http.StatusOK || response.Body.String() != detail {
+		t.Fatalf("expected unchanged runtime detail, got %d %s", response.Code, response.Body)
+	}
+}
+
+func TestHandleProxyForwardsNodeSandboxes(t *testing.T) {
+	const path = "/nodes/node-a/sandboxes"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
 		if got := r.URL.Query().Get("clusterID"); got != "cluster-1" {
@@ -853,7 +910,7 @@ func TestHandleProxyDirectForwardsNodeDetail(t *testing.T) {
 		},
 	}, 5*time.Second, 4<<20)
 
-	request := httptest.NewRequest(http.MethodGet, "http://gateway.test/nodes/node-a?clusterID=cluster-1", nil)
+	request := httptest.NewRequest(http.MethodGet, "http://gateway.test"+path+"?clusterID=cluster-1", nil)
 	response := httptest.NewRecorder()
 
 	authenticatedTestHandler(server).ServeHTTP(response, request)
@@ -863,6 +920,114 @@ func TestHandleProxyDirectForwardsNodeDetail(t *testing.T) {
 	}
 	if strings.TrimSpace(response.Body.String()) != `{"id":"node-a"}` {
 		t.Fatalf("unexpected response body: %s", response.Body.String())
+	}
+}
+
+func TestNodeStatusChangeTimesOutStalledBody(t *testing.T) {
+	server := newTestServer(t, stubSchedulerClient{}, 100*time.Millisecond, 4<<20)
+	gateway := httptest.NewServer(authenticatedTestHandler(server))
+	defer gateway.Close()
+	conn, err := net.Dial("tcp", gateway.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the connection open after the first byte of the declared body.
+	if _, err := io.WriteString(conn, "POST /nodes/node-a HTTP/1.1\r\nHost: gateway.test\r\nContent-Length: 21\r\n\r\n{"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("got %s, want 408 for a stalled body", resp.Status)
+	}
+}
+
+func TestNodeStatusChangeUsesScheduler(t *testing.T) {
+	const path = "/nodes/node-a"
+	const drain = `{"status":"draining","clusterID":"00910af6-105c-4083-bfd4-10003fe4a150"}`
+	for _, tc := range []struct {
+		body   string
+		code   int
+		target schedulerv1.NodeStatus
+		rpcErr error
+	}{
+		{drain, 401, 0, nil},
+		{drain, 204, schedulerv1.NodeStatus_NODE_STATUS_LINGERING, nil},
+		{`{"status":"ready"}`, 204, schedulerv1.NodeStatus_NODE_STATUS_READY, nil},
+		{drain, 409, schedulerv1.NodeStatus_NODE_STATUS_LINGERING, status.Error(codes.Aborted, "busy")},
+		{drain, 401, schedulerv1.NodeStatus_NODE_STATUS_LINGERING, status.Error(codes.Unauthenticated, "invalid key")},
+		{drain, 403, schedulerv1.NodeStatus_NODE_STATUS_LINGERING, status.Error(codes.PermissionDenied, "denied")},
+		{drain, 404, schedulerv1.NodeStatus_NODE_STATUS_LINGERING, status.Error(codes.NotFound, "missing")},
+		{drain, 503, schedulerv1.NodeStatus_NODE_STATUS_LINGERING, status.Error(codes.Unavailable, "timeout")},
+		{`{"status":"unhealthy"}`, 400, 0, nil},
+		{`{"status":"draining","clusterID":"invalid"}`, 400, 0, nil},
+		{`{}`, 400, 0, nil},
+		{`{"status":"ready"}{}`, 400, 0, nil},
+	} {
+		calls := 0
+		server := newTestServer(t, stubSchedulerClient{
+			setNodeStatusFunc: func(ctx context.Context, req *schedulerv1.SetNodeStatusRequest) error {
+				calls++
+				md, _ := metadata.FromOutgoingContext(ctx)
+				if keys := md.Get(headerAPIKey); len(keys) != 1 || keys[0] != testAPIKey {
+					t.Fatal("missing caller API key")
+				}
+				if req.GetNodeId() != "node-a" || req.GetStatus() != tc.target ||
+					(tc.body == drain && req.GetClusterId() != "00910af6-105c-4083-bfd4-10003fe4a150") {
+					t.Fatalf("unexpected status request: %v", req)
+				}
+				return tc.rpcErr
+			},
+		}, time.Second, 1024)
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
+		request.Header.Set(headerSandboxID, "other-sandbox")
+		if tc.code != 401 || tc.rpcErr != nil {
+			request.Header.Set(headerAPIKey, testAPIKey)
+		}
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, request)
+		if response.Code != tc.code || (calls == 1) != (tc.target != 0) {
+			t.Fatalf("POST %s: status %d, want %d, calls %d", tc.body, response.Code, tc.code, calls)
+		}
+		if tc.code >= 400 {
+			var body struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body.Code != tc.code || body.Message == "" {
+				t.Fatalf("invalid JSON error for %d: %s", tc.code, response.Body)
+			}
+		}
+	}
+	if _, ok := isNodeDetailRequest(httptest.NewRequest(http.MethodPost, path+"/sandboxes", nil)); ok {
+		t.Fatal("matched POST on the read-only sandbox list")
+	}
+}
+
+func TestNodeStatusChangePrefersAdminToken(t *testing.T) {
+	server := newTestServer(t, stubSchedulerClient{
+		setNodeStatusFunc: func(ctx context.Context, _ *schedulerv1.SetNodeStatusRequest) error {
+			md, _ := metadata.FromOutgoingContext(ctx)
+			if tokens := md.Get(headerAdminToken); len(tokens) != 1 || tokens[0] != testAPIKey || len(md.Get(headerAPIKey)) != 0 {
+				t.Fatal("expected only the validated admin token")
+			}
+			return nil
+		},
+	}, time.Second, 1024)
+	req := httptest.NewRequest(http.MethodPost, "/nodes/node-a", strings.NewReader(`{"status":"ready"}`))
+	req.Header.Set(headerAdminToken, testAPIKey)
+	req.Header.Set(headerAPIKey, "unrelated")
+	resp := httptest.NewRecorder()
+	server.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusNoContent {
+		t.Fatalf("expected successful update, got %d", resp.Code)
 	}
 }
 

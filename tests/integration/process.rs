@@ -1,4 +1,5 @@
 use crate::common;
+use agentenv::snapshot::mock::wait_for_startup_recording;
 use agentenv::types::SandboxId;
 
 use std::collections::HashMap;
@@ -74,6 +75,7 @@ async fn numeric_image_users_preserve_identity_after_start_and_resume() -> Resul
                     )
                     .await?;
                 sandbox.stop().await?;
+                wait_for_startup_recording(&snapshot).await?;
                 sandbox = FirecrackerSandbox::from_snapshot_files(
                     snapshot,
                     common_config.clone(),

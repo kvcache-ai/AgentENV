@@ -13,7 +13,7 @@ use crate::cfg::ConfigManager;
 use crate::sandbox::ublk::UblkDeviceManager;
 use crate::snapshot::MEMORY_STARTUP_TRACE_ARTIFACT;
 
-/// Recording is opt-in for every repository backend. The publisher selects
+/// Recording uses the same switch for every backend. The publisher selects
 /// the durable manifest destination appropriate to its backend.
 pub(crate) fn recording_enabled_for(config: &crate::cfg::SnapshotConfig) -> bool {
     config.memory_startup_pack.enabled
@@ -223,53 +223,17 @@ mod tests {
 
     #[test]
     fn recording_gate_uses_feature_enablement_for_all_backends() {
-        fn startup_pack_config(enabled: bool) -> crate::cfg::SnapshotStartupPackConfig {
-            crate::cfg::SnapshotStartupPackConfig {
-                enabled,
-                record_min_window_ms: 200,
-                record_quiet_ms: 300,
-                record_max_window_ms: 2000,
-                record_budget_secs: 10,
-                max_pack_bytes: 1 << 30,
-                consume_enabled: false,
-                consume_timeout_secs: 30,
-            }
+        for repository_backend in [
+            SnapshotRepositoryBackendKind::PosixFs,
+            SnapshotRepositoryBackendKind::Oss,
+        ] {
+            let mut config = crate::cfg::SnapshotConfig {
+                repository_backend,
+                ..Default::default()
+            };
+            assert!(recording_enabled_for(&config));
+            config.memory_startup_pack.enabled = false;
+            assert!(!recording_enabled_for(&config));
         }
-
-        let default_config = crate::cfg::SnapshotConfig::default();
-        assert!(
-            !recording_enabled_for(&default_config),
-            "feature must be off by default"
-        );
-
-        let posix_enabled = crate::cfg::SnapshotConfig {
-            repository_backend: SnapshotRepositoryBackendKind::PosixFs,
-            memory_startup_pack: startup_pack_config(true),
-            ..Default::default()
-        };
-        assert!(
-            recording_enabled_for(&posix_enabled),
-            "enabled=true with posix_fs backend must record"
-        );
-
-        let oss_enabled = crate::cfg::SnapshotConfig {
-            repository_backend: SnapshotRepositoryBackendKind::Oss,
-            memory_startup_pack: startup_pack_config(true),
-            ..Default::default()
-        };
-        assert!(
-            recording_enabled_for(&oss_enabled),
-            "enabled=true with oss backend must record"
-        );
-
-        let oss_disabled = crate::cfg::SnapshotConfig {
-            repository_backend: SnapshotRepositoryBackendKind::Oss,
-            memory_startup_pack: startup_pack_config(false),
-            ..Default::default()
-        };
-        assert!(
-            !recording_enabled_for(&oss_disabled),
-            "enabled=false with oss backend must NOT record"
-        );
     }
 }
