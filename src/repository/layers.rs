@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use overlaybd::config::OverlaybdCompactOutput;
+use overlaybd::layer::LayerFile;
 
 use super::{
     BlobBody, BlobKey, BlobLocation, LayerRole, Repository, RepositoryError, RepositoryResult,
@@ -97,36 +98,163 @@ where
     let layers = writer
         .store_disk_config(image_config_path, LayerRole::Rootfs)
         .await?;
-    Ok((layers, writer.into_local_layers()))
+    // Config imports have no live seals to reuse.
+    Ok((layers, writer.uploads.prepared))
 }
 
-/// Re-uploads any managed layers reported missing by the metadata directory
-/// (e.g. reclaimed by a concurrent GC sweep between upload and SQL commit).
-pub(crate) async fn restore_missing_managed_layers(
-    repository: &dyn Repository,
-    layers: &[&ManagedLayerRef],
-    missing_uuids: &[String],
-    uploads: &[PreparedLayerUpload],
-) -> RepositoryResult<()> {
-    for &layer in layers {
-        let uuid = layer
-            .directory_uuid()
-            .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
-        if missing_uuids.contains(&uuid.to_string()) {
+/// Snapshots retain the prepared bytes or, on a hit, the seal that can reproduce them.
+#[derive(Default, Debug)]
+pub(crate) struct LayerUploads {
+    pub(crate) prepared: Vec<PreparedLayerUpload>,
+    reused: Vec<ReusedLayer>,
+}
+
+#[derive(Debug)]
+struct ReusedLayer {
+    layer: ManagedLayerRef,
+    source: LayerFile,
+    output: OverlaybdCompactOutput,
+}
+
+impl LayerUploads {
+    /// Peer publication must skip local files whose contents were not prepared.
+    pub(crate) fn reused_paths(&self) -> impl Iterator<Item = &Path> {
+        self.reused.iter().map(|entry| entry.source.path.as_path())
+    }
+}
+
+/// Images and volumes can restore directly from prepared files. Snapshots can
+/// also regenerate a reused object from a retained seal.
+pub(crate) struct LayerRecovery<'a> {
+    prepared: &'a [PreparedLayerUpload],
+    reused: &'a [ReusedLayer],
+}
+
+impl<'a> From<&'a [PreparedLayerUpload]> for LayerRecovery<'a> {
+    fn from(prepared: &'a [PreparedLayerUpload]) -> Self {
+        Self {
+            prepared,
+            reused: &[],
+        }
+    }
+}
+
+impl<'a> From<&'a LayerUploads> for LayerRecovery<'a> {
+    fn from(uploads: &'a LayerUploads) -> Self {
+        Self {
+            prepared: &uploads.prepared,
+            reused: &uploads.reused,
+        }
+    }
+}
+
+impl LayerRecovery<'_> {
+    pub(crate) async fn restore(
+        self,
+        repository: &dyn Repository,
+        layers: &[&ManagedLayerRef],
+        missing: &[String],
+    ) -> RepositoryResult<()> {
+        let Self { prepared, reused } = self;
+        for &layer in layers {
+            let uuid = layer
+                .directory_uuid()
+                .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
+            if !missing.contains(&uuid.to_string()) {
+                continue;
+            }
             let key = BlobKey::Layer(layer.digest.clone());
-            if !repository.has_blob(&key).await? {
-                let source = uploads
+            if let Some(entry) = reused.iter().find(|entry| &entry.layer == layer) {
+                // Publication and GC recovery serialize repairs of the same seal.
+                let _guard = entry.source.lock_export().await.map_err(|error| {
+                    RepositoryError::backend(
+                        format!("validate retained layer '{}'", entry.source.path.display()),
+                        error,
+                    )
+                })?;
+                if let Some(upload) = entry.prepare_if_missing(repository).await? {
+                    repository
+                        .put_blob(&key, BlobBody::File(upload.path()))
+                        .await?;
+                }
+            } else if !repository.has_blob(&key).await? {
+                let file = prepared
                     .iter()
                     .find(|upload| upload.digest() == layer.digest)
-                    .map(PreparedLayerUpload::path)
                     .ok_or_else(|| RepositoryError::ManagedLayerNotFound {
                         digest: layer.digest.clone(),
                     })?;
-                repository.put_blob(&key, BlobBody::File(source)).await?;
+                repository
+                    .put_blob(&key, BlobBody::File(file.path()))
+                    .await?;
             }
         }
+        Ok(())
     }
-    Ok(())
+}
+
+async fn prepare<R: Repository + ?Sized>(
+    repository: &R,
+    file: LayerFile,
+    output: OverlaybdCompactOutput,
+) -> RepositoryResult<(PreparedLayerUpload, Option<String>)> {
+    let staging_dir = repository.staging_dir();
+    prepare_layer_file_upload(file, output, move || {
+        super::interfaces::create_staging_file(staging_dir.as_deref()).map_err(anyhow::Error::from)
+    })
+    .await
+    .map_err(|error| RepositoryError::backend("prepare layer upload", error))
+}
+
+impl ReusedLayer {
+    /// The caller holds the seal lock through the following write, if any.
+    async fn prepare_if_missing<R: Repository + ?Sized>(
+        &self,
+        repository: &R,
+    ) -> RepositoryResult<Option<PreparedLayerUpload>> {
+        let expected = &self.layer;
+        if let Some(size) = repository
+            .stat_blob(&BlobKey::Layer(expected.digest.clone()))
+            .await?
+        {
+            if size != expected.size {
+                return Err(RepositoryError::IntegrityMismatch {
+                    artifact: format!("managed layer '{}'", expected.digest),
+                    expected: expected.size.to_string(),
+                    actual: size.to_string(),
+                });
+            }
+            return Ok(None);
+        }
+
+        // Discard the original descriptor so raw passthrough also hashes the retained bytes.
+        let file = LayerFile::from_path(self.source.path.clone(), None)
+            .await
+            .map_err(|error| {
+                RepositoryError::backend(
+                    format!(
+                        "reopen '{}' for {}",
+                        self.source.path.display(),
+                        expected.digest
+                    ),
+                    error,
+                )
+            })?;
+        let (upload, uuid) = prepare(repository, file, self.output).await?;
+        let actual = ManagedLayerRef {
+            digest: upload.digest().to_owned(),
+            size: upload.size(),
+            uuid,
+        };
+        if &actual != expected {
+            return Err(RepositoryError::IntegrityMismatch {
+                artifact: "rebuilt disk layer".into(),
+                expected: format!("{expected:?}"),
+                actual: format!("{actual:?}"),
+            });
+        }
+        Ok(Some(upload))
+    }
 }
 
 /// Uploads and deduplicates OverlayBD [`LayerChain`] layers into a
@@ -136,7 +264,7 @@ pub(crate) struct RepositoryLayerWriter<'a, R: ?Sized> {
     repository: &'a R,
     compression: OverlaybdCompactOutput,
     managed_layers_repo_blob_url: Option<String>,
-    local_layers: Vec<PreparedLayerUpload>,
+    uploads: LayerUploads,
 }
 
 impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
@@ -146,7 +274,7 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
             repository,
             compression: OverlaybdCompactOutput::from(&policy.compression),
             managed_layers_repo_blob_url: repository.managed_layers_repo_blob_url(),
-            local_layers: Vec::new(),
+            uploads: LayerUploads::default(),
         }
     }
 
@@ -162,11 +290,11 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
         &mut self,
         layers: impl IntoIterator<Item = PreparedLayerUpload>,
     ) {
-        self.local_layers.extend(layers);
+        self.uploads.prepared.extend(layers);
     }
 
-    pub(crate) fn into_local_layers(self) -> Vec<PreparedLayerUpload> {
-        self.local_layers
+    pub(crate) fn into_local_layers(self) -> LayerUploads {
+        self.uploads
     }
 
     /// Volumes, built/pulled images, and legacy config inputs enter the same
@@ -200,7 +328,7 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
                     layers.push(LayerRef::External(external.clone()));
                 }
                 layer => layers.push(LayerRef::Managed(
-                    self.store_source(layer.clone(), role, chain.managed_repo_blob_url.as_deref())
+                    self.store_source(layer, role, chain.managed_repo_blob_url.as_deref())
                         .await?,
                 )),
             }
@@ -216,7 +344,7 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
         for layer in &chain.layers {
             layers.push(
                 self.store_source(
-                    layer.clone(),
+                    layer,
                     LayerRole::Memory,
                     chain.managed_repo_blob_url.as_deref(),
                 )
@@ -228,7 +356,7 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
 
     async fn store_source(
         &mut self,
-        source: LayerSource,
+        source: &LayerSource,
         role: LayerRole,
         managed_repo: Option<&str>,
     ) -> RepositoryResult<ManagedLayerRef> {
@@ -285,7 +413,7 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
                             .await?;
                     }
                 }
-                return Ok(metadata);
+                return Ok(metadata.clone());
             }
             LayerSource::Referenced {
                 reference: LayerRef::External(_),
@@ -297,14 +425,48 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
             }
             LayerSource::File(file) => file,
         };
-        let staging_dir = self.repository.staging_dir();
-        let (upload, uuid) = prepare_layer_file_upload(file, self.compression, move || {
-            super::interfaces::create_staging_file(staging_dir.as_deref())
-                .map_err(anyhow::Error::from)
-        })
-        .await
-        .map_err(|error| RepositoryError::backend("prepare layer upload", error))?;
-        self.put_prepared(upload, uuid, role).await
+        let mut export = match role {
+            LayerRole::Memory => None,
+            _ => file.lock_export().await.map_err(|error| {
+                RepositoryError::backend(
+                    format!("validate sealed layer '{}'", file.path.display()),
+                    error,
+                )
+            })?,
+        };
+        if let Some(descriptor) = export
+            .as_ref()
+            .and_then(|state| state.descriptor(self.compression))
+        {
+            let layer = ManagedLayerRef {
+                digest: descriptor.digest.clone(),
+                size: descriptor.size,
+                uuid: Some(file.uuid.to_string()),
+            };
+            let entry = ReusedLayer {
+                layer: layer.clone(),
+                source: file.clone(),
+                output: self.compression,
+            };
+            if let Some(upload) = entry.prepare_if_missing(self.repository).await? {
+                return self.put_prepared(upload, layer.uuid, role).await;
+            }
+            self.uploads.reused.push(entry);
+            return Ok(layer);
+        }
+
+        let (upload, uuid) = prepare(self.repository, file.clone(), self.compression).await?;
+        let layer = self.put_prepared(upload, uuid, role).await?;
+        if let Some(state) = &mut export {
+            state.record_stored(
+                self.compression,
+                overlaybd::LayerDescriptor {
+                    digest: layer.digest.clone(),
+                    size: layer.size,
+                },
+            );
+        }
+        Ok(layer)
     }
 
     /// The layer's digest and size describe exactly the prepared (possibly
@@ -323,7 +485,7 @@ impl<'a, R: Repository + ?Sized> RepositoryLayerWriter<'a, R> {
         self.repository
             .put_layer(&layer.digest, BlobBody::File(upload.path()), role)
             .await?;
-        self.local_layers.push(upload);
+        self.uploads.prepared.push(upload);
         Ok(layer)
     }
 }
@@ -447,3 +609,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(super) mod reuse_tests;

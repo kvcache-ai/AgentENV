@@ -295,6 +295,7 @@ pub(super) async fn capture_disk_snapshot(
         .snapshot_device(&runtime.device, compact_from, kind, compute_digest)
         .await?;
     if let Some(restack) = result.restack {
+        let restack = restack.with_shared_exports();
         let compacted = restack.compacted_lowers.is_some();
         if let Some((range, layer)) = restack.compacted_lowers {
             if range.start >= range.end || range.end > layers.layers.len() {

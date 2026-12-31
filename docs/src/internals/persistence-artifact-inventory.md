@@ -116,6 +116,22 @@ configuration, VMM launch metadata (backend, virtual sizes, drive slots), and
 rootfs, drive, and memory layer references. Temporary upper files and generated
 `image.json` files are not committed snapshot truth.
 
+When the live disk seals a layer or merges older layers, captures of that
+file share the digest and size of its last successful export in memory.
+The writer checks the seal, output format and stored size before reusing the
+object. The last capture or live disk that releases the file also releases
+the export information. It is never serialized. Layers loaded from a saved
+configuration follow the ordinary upload path until the runtime replaces
+them with a new base.
+
+If the object is missing, the writer rebuilds it from the retained file and
+checks that the resulting digest, size and layer UUID match. The same check
+applies if garbage collection removes a reused object before the SQL commit.
+A mismatch fails publication. A retained file that the writer skipped is
+not advertised to peers. This optimization applies to managed root disks
+and ordinary attached drives. Memory layers, persistent volumes and direct
+registry exports follow their existing publication paths.
+
 During runtime resolution, AgentENV converts the committed layer references
 into node-local rootfs, memory, and attached-drive configs, builds the
 in-memory `SnapshotRuntimeManifest` with node-local paths, and resolves the

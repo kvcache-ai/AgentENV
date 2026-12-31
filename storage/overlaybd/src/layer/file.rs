@@ -6,6 +6,7 @@ use anyhow::{ensure, Context, Result};
 use ring::digest::{Context as DigestContext, SHA256};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 use zerocopy::FromBytes;
 
@@ -19,13 +20,50 @@ use crate::lsmt::format::HeaderTrailer;
 
 use super::output::create_commit_args;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LayerFile {
     pub path: PathBuf,
     pub uuid: Uuid,
     pub descriptor: Option<LayerDescriptor>,
     is_sparse_rw: bool,
+    #[serde(skip)]
+    export: Option<Arc<Mutex<SharedExport>>>,
 }
+
+/// Copies of a seal can have different paths. Only clones of the same seal
+/// share its export, and the last clone releases the descriptor.
+#[derive(Debug)]
+pub struct SharedExport {
+    uuid: Uuid,
+    source: Option<LayerDescriptor>,
+    stored: Option<(OverlaybdCompactOutput, LayerDescriptor)>,
+}
+
+impl SharedExport {
+    pub fn descriptor(&self, output: OverlaybdCompactOutput) -> Option<&LayerDescriptor> {
+        self.stored
+            .as_ref()
+            .filter(|(mode, _)| *mode == output)
+            .map(|(_, descriptor)| descriptor)
+    }
+
+    /// Only a completed write replaces the previous successful export.
+    pub fn record_stored(&mut self, output: OverlaybdCompactOutput, descriptor: LayerDescriptor) {
+        self.stored = Some((output, descriptor));
+    }
+}
+
+// Exporting a layer does not change its identity or serialized form.
+impl PartialEq for LayerFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.uuid == other.uuid
+            && self.descriptor == other.descriptor
+            && self.is_sparse_rw == other.is_sparse_rw
+    }
+}
+
+impl Eq for LayerFile {}
 
 impl LayerFile {
     pub fn dense(path: PathBuf, uuid: Uuid, descriptor: Option<LayerDescriptor>) -> Self {
@@ -34,6 +72,7 @@ impl LayerFile {
             uuid,
             descriptor,
             is_sparse_rw: false,
+            export: None,
         }
     }
 
@@ -43,7 +82,45 @@ impl LayerFile {
             uuid,
             descriptor: None,
             is_sparse_rw: true,
+            export: None,
         }
+    }
+
+    fn enable_shared_exports(&mut self) {
+        if !self.uuid.is_nil() {
+            self.export = Some(Arc::new(Mutex::new(SharedExport {
+                uuid: self.uuid,
+                source: self.descriptor.clone(),
+                stored: None,
+            })));
+        }
+    }
+
+    /// Hold the seal lock through the destination check and any required write.
+    pub async fn lock_export(&self) -> Result<Option<MutexGuard<'_, SharedExport>>> {
+        let Some(export) = &self.export else {
+            return Ok(None);
+        };
+        let slot = export.lock().await;
+        ensure!(
+            slot.uuid == self.uuid && slot.source == self.descriptor,
+            "sealed layer descriptor changed: {}",
+            self.path.display()
+        );
+        if let Some(source) = &self.descriptor {
+            ensure!(
+                tokio::fs::metadata(&self.path).await?.len() == source.size,
+                "layer size differs from its descriptor: {}",
+                self.path.display()
+            );
+        }
+        let (uuid, _) = read_sealed_layer_uuids(&self.path).await?;
+        ensure!(
+            uuid == self.uuid,
+            "layer identity changed: {}",
+            self.path.display()
+        );
+        Ok(Some(slot))
     }
 
     pub fn is_sparse_rw(&self) -> bool {
@@ -64,6 +141,7 @@ impl LayerFile {
             uuid: layer.get_uuid(0)?,
             descriptor,
             is_sparse_rw: header.is_sparse_rw(),
+            export: None,
         })
     }
 }
@@ -92,6 +170,17 @@ impl From<&LayerFile> for LayerConfig {
 pub struct RestackResult {
     pub sealed_upper: LayerFile,
     pub compacted_lowers: Option<(Range<usize>, LayerFile)>,
+}
+
+impl RestackResult {
+    /// Each new seal gets its own export. Clones of that seal share the result.
+    pub fn with_shared_exports(mut self) -> Self {
+        self.sealed_upper.enable_shared_exports();
+        if let Some((_, base)) = &mut self.compacted_lowers {
+            base.enable_shared_exports();
+        }
+        self
+    }
 }
 
 async fn open_layer_vfile(
