@@ -36,6 +36,7 @@ pub struct TemplateBuildSpec {
     pub(super) steps: Vec<TemplateBuildStep>,
     alias: Option<String>,
     pub(super) resources: Option<SandboxResources>,
+    pub(super) max_disk_mib: Option<u64>,
     start_cmd: Option<String>,
     ready_cmd: Option<String>,
     startup_shell: Option<String>,
@@ -151,6 +152,11 @@ impl TemplateBuildSpec {
             memory_mib,
             disk_size_mib: 0,
         });
+        self
+    }
+
+    pub(crate) fn with_max_disk_mib(mut self, max_disk_mib: Option<u64>) -> Self {
+        self.max_disk_mib = max_disk_mib;
         self
     }
 

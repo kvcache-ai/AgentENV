@@ -143,6 +143,8 @@ func TestMatchCatalogRequest(t *testing.T) {
 		{name: "read team limits", method: http.MethodGet, path: "/unstable/admin/teams/2/limits", want: true},
 		{name: "update team limits", method: http.MethodPatch, path: "/unstable/admin/teams/2/limits", want: true},
 		{name: "replace team limits", method: http.MethodPut, path: "/unstable/admin/teams/2/limits", want: false},
+		{name: "read own team limits", method: http.MethodGet, path: "/unstable/teams/2/limits", want: true},
+		{name: "patch user team limits disallowed", method: http.MethodPatch, path: "/unstable/teams/2/limits", want: false},
 		{name: "issue team key", method: http.MethodPost, path: "/admin/teams/2/api-keys", want: true},
 		{name: "other admin path", method: http.MethodGet, path: "/admin/other", want: false},
 		{name: "create sandbox needs placement", method: http.MethodPost, path: "/sandboxes", want: false},

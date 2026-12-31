@@ -414,6 +414,15 @@ impl ObservabilityReporter {
                 backend: endpoint.backend.clone(),
                 address: endpoint.address.clone(),
             }),
+            active_team_sandboxes: snapshot
+                .active_team_sandboxes
+                .into_iter()
+                .map(|(id, team_id)| scheduler::ActiveTeamSandbox {
+                    sandbox_id: id.to_string(),
+                    team_id: team_id.get(),
+                })
+                .collect(),
+            has_active_team_sandboxes: true,
         }
     }
 
@@ -433,6 +442,8 @@ impl ObservabilityReporter {
                     requested_cpu: event.resources.cpu_count,
                     requested_memory_bytes: u64::from(event.resources.memory_mib) * 1024 * 1024,
                     requested_disk_bytes: u64::from(event.resources.disk_size_mib) * 1024 * 1024,
+                    team_id: event.team_id.get(),
+                    template_builder: event.template_builder,
                 })
                 .collect(),
         }

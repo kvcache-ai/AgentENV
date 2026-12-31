@@ -32,6 +32,8 @@ pub enum TemplatesGetResponse {
     Status200_SuccessfullyReturnedAllTemplates(Vec<models::Template>),
     /// Authentication error
     Status401_AuthenticationError(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -117,6 +119,8 @@ pub enum TemplatesTemplateIdDeleteResponse {
     Status401_AuthenticationError(models::Error),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
     /// Service unavailable
@@ -136,6 +140,8 @@ pub enum TemplatesTemplateIdGetResponse {
     Status401_AuthenticationError(models::Error),
     /// Not found
     Status404_NotFound(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -173,6 +179,8 @@ pub enum V2TemplatesGetResponse {
     Status401_AuthenticationError(models::Error),
     /// Forbidden
     Status403_Forbidden(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -203,6 +211,8 @@ pub enum V3TemplatesPostResponse {
     Status400_BadRequest(models::Error),
     /// Authentication error
     Status401_AuthenticationError(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }

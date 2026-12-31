@@ -620,6 +620,26 @@ impl ApiImpl {
                 "template {template_id} not found"
             )));
         }
+        let limits = self.team_limits.get_limits(scope.team()).await?;
+        if let (TemplateBuildBaseSource::Template(ref alias), Some(max_disk)) =
+            (&base_source, limits.disk_mb)
+        {
+            if let Some(base_runnable) = self
+                .snapshot_manager
+                .load_runnable_distributed(scope, alias)
+                .await
+                .map_err(|err| ApiError::from_snapshot_manager(&err))?
+            {
+                let base_disk = base_runnable.config.resources.disk_size_mib;
+                if base_disk > 0 && u64::from(base_disk) > max_disk {
+                    return Err(ApiError::bad_request(format!(
+                        "diskSizeMB ({base_disk}) exceeds the team limit of {max_disk} MiB"
+                    )));
+                }
+            }
+        }
+        spec = spec.with_max_disk_mib(limits.disk_mb);
+
         let session = self
             .builds
             .reserve(id.clone(), BuildKind::Steps, scope.team())?;
@@ -1355,10 +1375,17 @@ impl Templates<()> for ApiImpl {
         let job = match self.create_build_job(claims.team.id, body).await {
             Ok(job) => job,
             Err(err) => {
-                return Ok(err.client_or_server_response(
-                    V3TemplatesPostResponse::Status400_BadRequest,
-                    V3TemplatesPostResponse::Status500_ServerError,
-                ));
+                return Ok(match err {
+                    ApiError::BadRequest(_) => {
+                        V3TemplatesPostResponse::Status400_BadRequest(err.into_bad_request_model())
+                    }
+                    ApiError::TooManyRequests(_) => {
+                        V3TemplatesPostResponse::Status429_TooManyRequests(err.into_model())
+                    }
+                    other => V3TemplatesPostResponse::Status500_ServerError(
+                        other.into_server_error_model(),
+                    ),
+                });
             }
         };
 

@@ -207,7 +207,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	operation, snapshotRef := snapshotRequestOperation(r)
 	route, pathRouted := matchPathRoute(r.Method, r.URL.Path)
 	nodeID, nodeDetail := isNodeDetailRequest(r)
-	var listHandler func(http.ResponseWriter, *http.Request, context.Context)
+	var fanoutHandler func(http.ResponseWriter, *http.Request, context.Context, int64)
+	var nodeList bool
 	var sandboxID string
 	routeSource := routeSourceSchedule
 
@@ -218,11 +219,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		s.logHostRoutingHeaderConflicts(r, hostRoute)
 		routeSource, sandboxID = routeSourceHost, hostRoute.sandboxID
 	case isSandboxMetricsListRequest(r):
-		listHandler = s.handleSandboxMetricsList
+		fanoutHandler = s.handleSandboxMetricsList
 	case isClusterListRequest(r):
-		listHandler = s.handleClusterList
+		fanoutHandler = s.handleClusterList
 	case isNodeListRequest(r):
-		listHandler = s.handleNodeList
+		nodeList = true
 	case nodeDetail:
 		routeSource = routeSourcePath
 	case pathRouted && !route.allocatesBuild():
@@ -242,7 +243,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !isDataPlaneRouteSource(routeSource) {
-		if status := s.controlPlaneStatus(r); status != 0 {
+		teamID, status := s.authorizeControlPlane(r)
+		if status != 0 {
 			if isTeamKeyCreation(r) {
 				s.writeJSONError(w, status, http.StatusText(status))
 				return
@@ -250,19 +252,26 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(status)
 			return
 		}
-		// A control-plane request must never trigger the node's header fallback.
-		if hasProxyRoutingHeaders(r.Header) {
+		// A control-plane request must never trigger the node's header fallback
+		// or forward an external client's forged internal fan-out header.
+		if hasProxyRoutingHeaders(r.Header) || r.Header.Values(headerFanoutToken) != nil {
 			r = r.Clone(r.Context())
 			r.Header.Del(headerSandboxID)
 			r.Header.Del(headerE2BSandboxID)
 			r.Header.Del(headerTargetPort)
 			r.Header.Del(headerE2BTargetPort)
+			r.Header.Del(headerFanoutToken)
+		}
+		if fanoutHandler != nil {
+			setGatewayRouteSource(w, routeSourceGateway)
+			fanoutHandler(w, r, routingCtx, teamID)
+			return
 		}
 	}
 
-	if listHandler != nil {
+	if nodeList {
 		setGatewayRouteSource(w, routeSourceGateway)
-		listHandler(w, r, routingCtx)
+		s.handleNodeList(w, r, routingCtx)
 		return
 	}
 	setGatewayRouteSource(w, routeSource)
@@ -1004,46 +1013,67 @@ func isTeamKeyCreation(r *http.Request) bool {
 	return r.Method == http.MethodPost && r.URL.Path == "/api-keys"
 }
 
-// controlPlaneStatus validates a control-plane credential before scheduling
-// or fanning out, and returns 0 when the request may proceed. A runtime node
-// says who a team key authenticates as. Nodes repeat the check on the request
-// itself and enforce resource ownership.
-func (s *Server) controlPlaneStatus(r *http.Request) int {
+// authorizeControlPlane returns the authenticated team and a zero status on
+// success. Nodes still authenticate each request and check resource ownership.
+func (s *Server) authorizeControlPlane(r *http.Request) (int64, int) {
 	hasAdminToken := len(r.Header.Values(headerAdminToken)) > 0
 	if hasAdminToken && !singleHeaderMatches(r.Header, headerAdminToken, s.apiKey) {
-		return http.StatusUnauthorized
+		return 0, http.StatusUnauthorized
 	}
-	if hasAdminToken || singleHeaderMatches(r.Header, headerAPIKey, s.apiKey) {
-		// The deployment credential issues keys via the admin API only.
+	deploymentKey := hasAdminToken || singleHeaderMatches(r.Header, headerAPIKey, s.apiKey)
+	asTeam := r.Header.Values(headerTeamID)
+	resolveTarget := len(asTeam) != 0 && (isClusterListRequest(r) || isSandboxMetricsListRequest(r))
+	if deploymentKey {
 		if isTeamKeyCreation(r) {
-			return http.StatusUnauthorized
+			return 0, http.StatusUnauthorized
 		}
-		return 0
+		if !resolveTarget {
+			return defaultTeamID, 0
+		}
 	}
-	values := r.Header.Values(headerAPIKey)
-	if len(values) != 1 || values[0] == "" {
-		return http.StatusUnauthorized
+	if !deploymentKey && (len(r.Header.Values(headerAPIKey)) != 1 || r.Header.Get(headerAPIKey) == "") {
+		return 0, http.StatusUnauthorized
 	}
-	// The lookup uses the request context rather than handleProxy's routing
-	// deadline, so bound it here.
+
 	ctx := r.Context()
 	if s.requestTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.requestTimeout)
 		defer cancel()
 	}
-	key, err := s.teamKeys.resolve(values[0], func() (teamKey, error) {
-		return s.lookupTeamKey(ctx, values[0])
-	})
+	raw := controlPlaneKey(r)
+	key := teamKey{status: http.StatusOK, admin: true, teamID: defaultTeamID}
+	var err error
+	if !deploymentKey {
+		key, err = s.teamKeys.resolve(raw, func() (teamKey, error) {
+			return s.lookupTeamKey(ctx, raw, nil)
+		})
+	}
+	// Only an admin can act for another team. Ask a node to resolve it, and
+	// keep delegated identities separate from the key owner's cached answer.
+	if err == nil && key.admin && resolveTarget {
+		if len(asTeam) != 1 || asTeam[0] == "" {
+			return 0, http.StatusUnauthorized
+		}
+		key, err = s.teamKeys.resolve(raw+"\x00"+asTeam[0], func() (teamKey, error) {
+			return s.lookupTeamKey(ctx, raw, asTeam)
+		})
+	}
 	switch {
 	case err != nil:
 		s.logger.Warn("resolve team API key failed", zap.Error(err))
-		return http.StatusServiceUnavailable
+		return 0, http.StatusServiceUnavailable
 	case key.status != http.StatusOK:
-		return key.status
+		return 0, key.status
 	case isAdminRoute(r) && !key.admin:
-		// Keys of admin teams have the admin key's rights.
-		return http.StatusForbidden
+		return 0, http.StatusForbidden
 	}
-	return 0
+	return key.teamID, 0
+}
+
+func controlPlaneKey(r *http.Request) string {
+	if token := r.Header.Get(headerAdminToken); token != "" {
+		return token
+	}
+	return r.Header.Get(headerAPIKey)
 }

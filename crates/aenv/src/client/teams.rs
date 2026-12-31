@@ -77,18 +77,18 @@ pub struct ApiKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamLimits {
-    pub max_length_hours: i64,
-    pub concurrent_sandboxes: i64,
-    pub concurrent_template_builds: i64,
-    pub max_vcpu: i64,
-    pub max_ram_mb: i64,
-    pub disk_mb: i64,
-    pub events_ttl_days: i64,
+    pub max_length_hours: Option<i64>,
+    pub concurrent_sandboxes: Option<i64>,
+    pub concurrent_template_builds: Option<i64>,
+    pub max_vcpu: Option<i64>,
+    pub max_ram_mb: Option<i64>,
+    pub disk_mb: Option<i64>,
+    pub events_ttl_days: Option<i64>,
     pub default_free_disk_size_mb: i64,
-    pub max_free_disk_size_mb: i64,
-    pub api_team_rps_list: i64,
-    pub api_team_rps_delete: i64,
-    pub max_secrets: i64,
+    pub max_free_disk_size_mb: Option<i64>,
+    pub api_team_rps_list: Option<i64>,
+    pub api_team_rps_delete: Option<i64>,
+    pub max_secrets: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -96,15 +96,67 @@ pub struct TeamLimitsResponse {
     pub limits: TeamLimits,
 }
 
+/// Tri-state field for partial JSON limit updates (`omitted`, `null`, or `value`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PatchLimit {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(u64),
+}
+
+impl PatchLimit {
+    pub const fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+}
+
+impl Serialize for PatchLimit {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Unchanged | Self::Clear => serializer.serialize_none(),
+            Self::Set(value) => serializer.serialize_some(value),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamLimitsPatch {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_vcpu: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_ram_mb: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_length_hours: Option<u64>,
+    #[serde(skip_serializing_if = "PatchLimit::is_unchanged")]
+    pub max_vcpu: PatchLimit,
+    #[serde(skip_serializing_if = "PatchLimit::is_unchanged")]
+    pub max_ram_mb: PatchLimit,
+    #[serde(skip_serializing_if = "PatchLimit::is_unchanged")]
+    pub max_length_hours: PatchLimit,
+    #[serde(skip_serializing_if = "PatchLimit::is_unchanged")]
+    pub concurrent_sandboxes: PatchLimit,
+    #[serde(skip_serializing_if = "PatchLimit::is_unchanged")]
+    pub concurrent_template_builds: PatchLimit,
+    #[serde(skip_serializing_if = "PatchLimit::is_unchanged")]
+    pub disk_mb: PatchLimit,
+    #[serde(skip_serializing_if = "PatchLimit::is_unchanged")]
+    pub api_team_rps_list: PatchLimit,
+    #[serde(skip_serializing_if = "PatchLimit::is_unchanged")]
+    pub api_team_rps_delete: PatchLimit,
+}
+
+impl TeamLimitsPatch {
+    pub const fn clear_all() -> Self {
+        Self {
+            max_vcpu: PatchLimit::Clear,
+            max_ram_mb: PatchLimit::Clear,
+            max_length_hours: PatchLimit::Clear,
+            concurrent_sandboxes: PatchLimit::Clear,
+            concurrent_template_builds: PatchLimit::Clear,
+            disk_mb: PatchLimit::Clear,
+            api_team_rps_list: PatchLimit::Clear,
+            api_team_rps_delete: PatchLimit::Clear,
+        }
+    }
 }
 
 impl Client {
@@ -364,11 +416,13 @@ mod tests {
     fn update_team_limits_omits_unspecified_fields_and_returns_effective_limits() {
         let (client, server) = serve_once(
             "200 OK",
-            r#"{"limits":{"maxVcpu":2,"maxRamMb":8192,"maxLengthHours":0,"concurrentSandboxes":0,"concurrentTemplateBuilds":0,"diskMb":0,"eventsTtlDays":0,"defaultFreeDiskSizeMb":0,"maxFreeDiskSizeMb":0,"apiTeamRpsList":0,"apiTeamRpsDelete":0,"maxSecrets":0}}"#,
+            r#"{"limits":{"maxVcpu":2,"maxRamMb":8192,"maxLengthHours":null,"concurrentSandboxes":0,"concurrentTemplateBuilds":null,"diskMb":null,"eventsTtlDays":null,"defaultFreeDiskSizeMb":0,"maxFreeDiskSizeMb":null,"apiTeamRpsList":10,"apiTeamRpsDelete":null,"maxSecrets":null}}"#,
         );
         let patch = TeamLimitsPatch {
-            max_vcpu: Some(2),
-            max_length_hours: Some(0),
+            max_vcpu: PatchLimit::Set(2),
+            max_length_hours: PatchLimit::Clear,
+            concurrent_sandboxes: PatchLimit::Set(0),
+            api_team_rps_list: PatchLimit::Set(10),
             ..Default::default()
         };
         let updated = client.update_team_limits("2", &patch).unwrap();
@@ -377,8 +431,19 @@ mod tests {
             request.request_line,
             "PATCH /unstable/admin/teams/2/limits HTTP/1.1"
         );
-        assert_eq!(request.body, json!({"maxVcpu": 2, "maxLengthHours": 0}));
-        assert_eq!(updated.limits.max_ram_mb, 8192);
+        assert_eq!(
+            request.body,
+            json!({
+                "maxVcpu": 2,
+                "maxLengthHours": null,
+                "concurrentSandboxes": 0,
+                "apiTeamRpsList": 10
+            })
+        );
+        assert_eq!(updated.limits.max_ram_mb, Some(8192));
+        assert_eq!(updated.limits.max_length_hours, None);
+        assert_eq!(updated.limits.concurrent_sandboxes, Some(0));
+        assert_eq!(updated.limits.api_team_rps_list, Some(10));
     }
 
     #[test]

@@ -130,7 +130,7 @@ func TestSelfServiceKeyCreationRequiresTeamKey(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api-keys", nil)
 		req.Header.Set(tc.header, tc.value)
 		req.Header.Set(headerTeamID, "1")
-		if got := s.controlPlaneStatus(req); got != tc.want {
+		if _, got := s.authorizeControlPlane(req); got != tc.want {
 			t.Errorf("%s=%s: status %d, want %d", tc.header, tc.value, got, tc.want)
 		}
 	}
@@ -167,7 +167,7 @@ func TestControlPlaneStatusForTeamKeys(t *testing.T) {
 		{"/sandboxes", headerAPIKey, "", http.StatusUnauthorized},
 		{"/sandboxes", "", "", http.StatusUnauthorized},
 	} {
-		if got := s.controlPlaneStatus(teamKeyRequest(tc.path, tc.header, tc.value)); got != tc.want {
+		if _, got := s.authorizeControlPlane(teamKeyRequest(tc.path, tc.header, tc.value)); got != tc.want {
 			t.Errorf("%s %s=%s: status %d, want %d", tc.path, tc.header, tc.value, got, tc.want)
 		}
 	}
@@ -185,7 +185,7 @@ func TestControlPlaneStatusBoundsTeamKeyLookup(t *testing.T) {
 			return nil, ctx.Err()
 		},
 	}, 10*time.Millisecond, 1024)
-	if got := s.controlPlaneStatus(teamKeyRequest("/sandboxes", headerAPIKey, "team-key")); got != http.StatusServiceUnavailable {
+	if _, got := s.authorizeControlPlane(teamKeyRequest("/sandboxes", headerAPIKey, "team-key")); got != http.StatusServiceUnavailable {
 		t.Errorf("stalled lookup: status %d, want 503", got)
 	}
 }
@@ -206,7 +206,7 @@ func TestTeamKeysNeedANodeAnswer(t *testing.T) {
 			})
 			s := newTestServer(t, scheduler, time.Second, 1024)
 			for range 2 {
-				if got := s.controlPlaneStatus(teamKeyRequest("/sandboxes", headerAPIKey, "team-key")); got != http.StatusServiceUnavailable {
+				if _, got := s.authorizeControlPlane(teamKeyRequest("/sandboxes", headerAPIKey, "team-key")); got != http.StatusServiceUnavailable {
 					t.Fatalf("status %d, want 503", got)
 				}
 			}
@@ -218,10 +218,60 @@ func TestTeamKeysNeedANodeAnswer(t *testing.T) {
 
 	// Without an active node only the admin key can be checked.
 	s := newTestServer(t, stubSchedulerClient{}, time.Second, 1024)
-	if got := s.controlPlaneStatus(teamKeyRequest("/sandboxes", headerAPIKey, "team-key")); got != http.StatusServiceUnavailable {
+	if _, got := s.authorizeControlPlane(teamKeyRequest("/sandboxes", headerAPIKey, "team-key")); got != http.StatusServiceUnavailable {
 		t.Errorf("no active node: status %d, want 503", got)
 	}
-	if got := s.controlPlaneStatus(teamKeyRequest("/nodes", headerAPIKey, testAPIKey)); got != 0 {
+	if _, got := s.authorizeControlPlane(teamKeyRequest("/nodes", headerAPIKey, testAPIKey)); got != 0 {
 		t.Errorf("no active node: admin key status %d, want 0", got)
+	}
+}
+
+func TestFanoutUsesNodeResolvedEffectiveTeam(t *testing.T) {
+	var requests atomic.Int32
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		raw := r.Header.Get(headerAPIKey)
+		if raw != testAPIKey && raw != "admins-key" {
+			t.Errorf("unexpected credential")
+		}
+		switch r.Header.Get(headerTeamID) {
+		case "":
+			_, _ = w.Write([]byte(`{"teamID":"4","admin":true}`))
+		case "7":
+			_, _ = w.Write([]byte(`{"teamID":"7","admin":true}`))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer node.Close()
+
+	s := newTestServer(t, stubSchedulerClient{
+		scheduleFunc: func(context.Context, *schedulerv1.ScheduleRequest, ...grpc.CallOption) (*schedulerv1.ScheduleResponse, error) {
+			return &schedulerv1.ScheduleResponse{Node: &schedulerv1.Node{NodeId: "n", Endpoint: node.URL}}, nil
+		},
+	}, time.Second, 1024)
+	for _, tc := range []struct {
+		header, key, target string
+		wantID              int64
+		wantStatus          int
+	}{
+		{headerAPIKey, "admins-key", "7", 7, 0},
+		{headerAPIKey, "admins-key", "", 4, 0},
+		{headerAPIKey, "admins-key", "7", 7, 0},
+		{headerAdminToken, testAPIKey, "7", 7, 0},
+		{headerAPIKey, testAPIKey, "", 1, 0},
+		{headerAPIKey, testAPIKey, "404", 0, http.StatusUnauthorized},
+	} {
+		req := teamKeyRequest("/sandboxes", tc.header, tc.key)
+		if tc.target != "" {
+			req.Header.Set(headerTeamID, tc.target)
+		}
+		id, status := s.authorizeControlPlane(req)
+		if id != tc.wantID || status != tc.wantStatus {
+			t.Errorf("target %q: team=%d status=%d, want %d/%d", tc.target, id, status, tc.wantID, tc.wantStatus)
+		}
+	}
+	if requests.Load() != 4 {
+		t.Fatalf("expected four identity lookups, got %d", requests.Load())
 	}
 }

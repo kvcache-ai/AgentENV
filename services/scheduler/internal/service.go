@@ -27,6 +27,9 @@ type Service struct {
 	strategy                Strategy
 	store                   BindingStore
 	artifacts               ArtifactStore
+	teamQuotas              *TeamQuotaTracker
+	rateLimiter             RateLimiter
+	fanoutPolicies          fanoutPolicyCache
 	artifactLookupNodeLimit int
 	resourceLimit           *config.NodeResourceLimit
 	affinity                *labelAffinity
@@ -44,12 +47,14 @@ func NewService(logger *zap.Logger, nodes NodeRegistry, strategy Strategy, store
 		nodes = NewAtomicNodeRegistry(nil, defaultObservedReportTTL)
 	}
 	s := &Service{
-		logger:    logger,
-		nodes:     nodes,
-		strategy:  strategy,
-		store:     store,
-		artifacts: NewInMemoryArtifactStore(defaultArtifactStoreCapacity),
-		now:       time.Now,
+		logger:      logger,
+		nodes:       nodes,
+		strategy:    strategy,
+		store:       store,
+		artifacts:   NewInMemoryArtifactStore(defaultArtifactStoreCapacity),
+		teamQuotas:  NewTeamQuotaTracker(),
+		rateLimiter: NewInMemoryRateLimiter(),
+		now:         time.Now,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -94,6 +99,15 @@ func WithLeadership(leadership leadershipView) ServiceOption {
 func WithClock(now func() time.Time) ServiceOption {
 	return func(s *Service) {
 		s.now = now
+	}
+}
+
+// WithRateLimiter configures the backing per-team API rate limiter.
+func WithRateLimiter(limiter RateLimiter) ServiceOption {
+	return func(s *Service) {
+		if limiter != nil {
+			s.rateLimiter = limiter
+		}
 	}
 }
 
@@ -393,12 +407,16 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 			)
 			return nil, status.Error(codes.Unavailable, "binding store unavailable")
 		}
+		if req.GetHasActiveTeamSandboxes() {
+			s.teamQuotas.ReconcileNode(node.ID, req.GetActiveTeamSandboxes())
+		}
 	}
 	return &schedulerv1.HeartbeatResponse{CpuConfigJson: cpuConfigJSON}, nil
 }
 
 func (s *Service) ReportSandboxEvent(_ context.Context, req *schedulerv1.ReportSandboxEventRequest) (*schedulerv1.ReportSandboxEventResponse, error) {
-	s.logger.Debug("scheduler ignored sandbox event batch",
+	s.teamQuotas.ApplyEvents(req.GetNodeId(), req.GetEvents())
+	s.logger.Debug("scheduler ingested sandbox event batch",
 		zap.String("node_id", req.GetNodeId()),
 		zap.String("service_instance_id", req.GetServiceInstanceId()),
 		zap.Int("event_count", len(req.GetEvents())),
@@ -544,8 +562,67 @@ func (s *Service) UnregisterNode(_ context.Context, req *schedulerv1.UnregisterN
 		return nil, status.Error(codes.Unavailable, "binding store unavailable")
 	}
 	s.artifacts.ForgetNode(nodeID)
+	s.teamQuotas.ForgetNode(nodeID)
 
 	return &schedulerv1.UnregisterNodeResponse{}, nil
+}
+
+func (s *Service) isNodeQuotaHealthy(nodeID string, now time.Time) bool {
+	obs, ok := s.nodes.GetObserved(nodeID, "", now)
+	if ok {
+		return obs.GetSnapshot().GetStatus() != schedulerv1.NodeStatus_NODE_STATUS_UNHEALTHY
+	}
+	if _, inRegistry := s.nodes.Resolve(nodeID); inRegistry {
+		return true
+	}
+	// If no discovery nodes are configured at all (isolated unit tests), keep entries alive.
+	return len(s.nodes.Snapshot(true)) == 0
+}
+
+func (s *Service) AcquireTeamSandboxQuota(_ context.Context, req *schedulerv1.AcquireTeamSandboxQuotaRequest) (*schedulerv1.AcquireTeamSandboxQuotaResponse, error) {
+	if req.GetTeamId() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "team_id must be positive")
+	}
+	now := s.now()
+	return s.teamQuotas.Acquire(req, now, func(nodeID string) bool {
+		return s.isNodeQuotaHealthy(nodeID, now)
+	}), nil
+}
+
+func (s *Service) ReleaseTeamSandboxQuota(_ context.Context, req *schedulerv1.ReleaseTeamSandboxQuotaRequest) (*schedulerv1.ReleaseTeamSandboxQuotaResponse, error) {
+	s.teamQuotas.Release(req)
+	return &schedulerv1.ReleaseTeamSandboxQuotaResponse{}, nil
+}
+
+func (s *Service) GetTeamSandboxCounts(_ context.Context, _ *schedulerv1.GetTeamSandboxCountsRequest) (*schedulerv1.GetTeamSandboxCountsResponse, error) {
+	now := s.now()
+	counts := s.teamQuotas.Counts(now, func(nodeID string) bool {
+		return s.isNodeQuotaHealthy(nodeID, now)
+	})
+	return &schedulerv1.GetTeamSandboxCountsResponse{Counts: counts}, nil
+}
+
+func (s *Service) CheckRateLimit(ctx context.Context, req *schedulerv1.CheckRateLimitRequest) (*schedulerv1.CheckRateLimitResponse, error) {
+	if req.GetTeamId() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "team_id must be positive")
+	}
+	if strings.TrimSpace(req.GetMethod()) == "" || strings.TrimSpace(req.GetRoute()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "method and route are required")
+	}
+	if req.GetRatePerSec() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "rate_per_sec must be positive")
+	}
+	resp, err := s.rateLimiter.Check(ctx, req, s.now())
+	if err != nil {
+		s.logger.Warn("scheduler rate limit check failed",
+			zap.Int64("team_id", req.GetTeamId()),
+			zap.String("method", req.GetMethod()),
+			zap.String("route", req.GetRoute()),
+			zap.Error(err),
+		)
+		return nil, status.Error(codes.Unavailable, "rate limiter unavailable")
+	}
+	return resp, nil
 }
 
 func (s *Service) isKnownNode(node Node) bool {

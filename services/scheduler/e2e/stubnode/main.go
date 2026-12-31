@@ -67,6 +67,9 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /nodes", s.withAuth(s.handleNodes))
+	mux.HandleFunc("GET /internal/auth/fanout-policy", s.withAuth(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"teamID": "1", "apiTeamRpsList": nil, "validForMs": 5000})
+	}))
 	mux.HandleFunc("GET /sandboxes", s.withAuth(s.handleSandboxes))
 	mux.HandleFunc("POST /control/metrics", s.handleSetMetrics)
 	mux.HandleFunc("POST /control/sandboxes", s.handleSetSandboxes)

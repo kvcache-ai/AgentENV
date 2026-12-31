@@ -3,11 +3,12 @@ use std::sync::{Arc, Mutex};
 
 use agentenv_domain::{
     ApiKeyHash, ApiKeyIdentity, BuildErrorReason, BuildJobTransition, BuildStatus, BuildTarget,
-    ExternalLayer, ImageTag, LayerRef, ManagedLayerRef, NewApiKey, PublishedImage, ResourceKind,
-    SandboxResources, Scope, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor,
-    SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotSource,
-    SnapshotVolume, TeamBan, TeamId, TeamLimits, TeamLimitsUpdate, TeamRecord, TeamRef, TeamSlug,
-    TeamUpdate, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_TEAM_ID,
+    ExternalLayer, ImageTag, LayerRef, LimitPatch, ManagedLayerRef, NewApiKey, PublishedImage,
+    ResourceKind, SandboxResources, Scope, SnapshotAlias, SnapshotConfig, SnapshotId,
+    SnapshotListCursor, SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
+    SnapshotSource, SnapshotVolume, TeamBan, TeamId, TeamLimits, TeamLimitsUpdate, TeamRecord,
+    TeamRef, TeamSlug, TeamUpdate, VolumeLeaseOp, VolumeMode, VolumeRecord, VolumeStatus,
+    DEFAULT_TEAM_ID,
 };
 use agentenv_metadata::{
     transport, DatabaseConfig, GcStorage, MetaClient, MetaError, MetaServer, SnapshotEntry,
@@ -1323,7 +1324,11 @@ async fn teams_scope_catalog_resources() -> Result<()> {
 async fn exercise_tenancy_transports(database: &DatabaseConfig) -> Result<()> {
     database.migrate().await?;
     let server = MetaServer::open(database).await?;
-    Box::pin(exercise_tenancy(&transport::embedded(server.clone()))).await?;
+    Box::pin(exercise_tenancy(
+        database,
+        &transport::embedded(server.clone()),
+    ))
+    .await?;
     Box::pin(exercise_image_rows(database, &server)).await?;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1339,6 +1344,7 @@ async fn exercise_tenancy_transports(database: &DatabaseConfig) -> Result<()> {
         },
     ));
     Box::pin(exercise_tenancy(
+        database,
         &transport::connect(&address, RPC_TOKEN).await?,
     ))
     .await?;
@@ -1498,7 +1504,7 @@ fn template(alias: &SnapshotAlias) -> SnapshotRecord {
     record
 }
 
-async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
+async fn exercise_tenancy(database: &DatabaseConfig, client: &MetaClient) -> Result<()> {
     // Every run uses fresh names because PostgreSQL state is shared across runs.
     let suffix = Uuid::now_v7().simple().to_string();
     let team_a = create_team(client, "a", &suffix).await?;
@@ -1997,17 +2003,17 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
         Err(MetaError::InvalidRequest { .. })
     ));
 
-    // Limits default to unlimited and must be positive.
+    // Limits default to unlimited (None); concurrentSandboxes allows 0 while the other 7 require >= 1.
     assert_eq!(
         client.get_team_limits(team_a.id).await?,
         TeamLimits::default()
     );
     let cpu = TeamLimitsUpdate {
-        max_vcpu: Some(4),
+        max_vcpu: LimitPatch::Set(4),
         ..TeamLimitsUpdate::default()
     };
     let ram = TeamLimitsUpdate {
-        max_ram_mb: Some(8192),
+        max_ram_mb: LimitPatch::Set(8192),
         ..TeamLimitsUpdate::default()
     };
     let (first, second) = tokio::try_join!(
@@ -2016,44 +2022,155 @@ async fn exercise_tenancy(client: &MetaClient) -> Result<()> {
     )?;
     assert_eq!(first.context("CPU limits")?.max_vcpu, Some(4));
     assert_eq!(second.context("RAM limits")?.max_ram_mb, Some(8192));
-    let limits = TeamLimits {
+    let mut limits = TeamLimits {
         max_vcpu: Some(4),
         max_ram_mb: Some(8192),
-        max_length_hours: None,
+        ..TeamLimits::default()
     };
     assert_eq!(client.get_team_limits(team_a.id).await?, limits);
+
+    // Setting all 8 fields, including concurrent_sandboxes = 0 (parked team).
+    let full = client
+        .update_team_limits(
+            team_a.id,
+            TeamLimitsUpdate {
+                max_length_hours: LimitPatch::Set(24),
+                concurrent_sandboxes: LimitPatch::Set(0),
+                concurrent_template_builds: LimitPatch::Set(2),
+                disk_mb: LimitPatch::Set(65536),
+                api_team_rps_list: LimitPatch::Set(15),
+                api_team_rps_delete: LimitPatch::Set(5),
+                ..TeamLimitsUpdate::default()
+            },
+        )
+        .await?
+        .context("full limits")?;
+    limits.max_length_hours = Some(24);
+    limits.concurrent_sandboxes = Some(0);
+    limits.concurrent_template_builds = Some(2);
+    limits.disk_mb = Some(65536);
+    limits.api_team_rps_list = Some(15);
+    limits.api_team_rps_delete = Some(5);
+    assert_eq!(full, limits);
+
     let cleared = client
         .update_team_limits(
             team_a.id,
             TeamLimitsUpdate {
-                max_vcpu: Some(0),
-                ..cpu
+                max_vcpu: LimitPatch::Clear,
+                concurrent_sandboxes: LimitPatch::Clear,
+                ..TeamLimitsUpdate::default()
             },
         )
         .await?;
-    assert_eq!(
-        cleared,
-        Some(TeamLimits {
-            max_vcpu: None,
-            ..limits
-        })
-    );
-    assert!(matches!(
-        client
-            .update_team_limits(
-                team_a.id,
-                TeamLimitsUpdate {
-                    max_vcpu: Some(u64::MAX),
-                    ..cpu
-                }
-            )
-            .await,
-        Err(MetaError::InvalidRequest { .. })
-    ));
+    limits.max_vcpu = None;
+    limits.concurrent_sandboxes = None;
+    assert_eq!(cleared, Some(limits));
+
+    // Zero is rejected for positive-only limits; values > i64::MAX are rejected.
+    for invalid_update in [
+        TeamLimitsUpdate {
+            max_vcpu: LimitPatch::Set(0),
+            ..TeamLimitsUpdate::default()
+        },
+        TeamLimitsUpdate {
+            concurrent_template_builds: LimitPatch::Set(0),
+            ..TeamLimitsUpdate::default()
+        },
+        TeamLimitsUpdate {
+            disk_mb: LimitPatch::Set(0),
+            ..TeamLimitsUpdate::default()
+        },
+        TeamLimitsUpdate {
+            api_team_rps_list: LimitPatch::Set(0),
+            ..TeamLimitsUpdate::default()
+        },
+        TeamLimitsUpdate {
+            api_team_rps_delete: LimitPatch::Set(0),
+            ..TeamLimitsUpdate::default()
+        },
+        TeamLimitsUpdate {
+            max_vcpu: LimitPatch::Set(u64::MAX),
+            ..TeamLimitsUpdate::default()
+        },
+    ] {
+        assert!(matches!(
+            client.update_team_limits(team_a.id, invalid_update).await,
+            Err(MetaError::InvalidRequest { .. })
+        ));
+    }
     assert!(client
         .update_team_limits(TeamId::new(i64::MAX)?, cpu)
         .await?
         .is_none());
+
+    // Enforce concurrent_template_builds atomically across waiting (fresh) and building jobs.
+    let quota_team = create_team(client, "build-quota", &suffix).await?;
+    client
+        .update_team_limits(
+            quota_team.id,
+            TeamLimitsUpdate {
+                concurrent_template_builds: LimitPatch::Set(1),
+                ..TeamLimitsUpdate::default()
+            },
+        )
+        .await?;
+    let quota_target = BuildTarget::Template {
+        alias: None,
+        resources: SandboxResources::default(),
+    };
+    let job_one = SnapshotId::generate();
+    client
+        .create_build_job(quota_team.id, job_one.clone(), quota_target.clone())
+        .await?;
+    let job_two = SnapshotId::generate();
+    assert!(matches!(
+        client
+            .create_build_job(quota_team.id, job_two.clone(), quota_target.clone())
+            .await,
+        Err(MetaError::BuildConcurrencyLimitReached { limit: 1 })
+    ));
+    // Backdate job_one's waiting timestamp beyond 15 minutes: orphaned waiting jobs no longer block.
+    let stale_ts = now_unix_ms() - 16 * 60 * 1000;
+    sql_rows(
+        database,
+        &format!(
+            "UPDATE build_jobs SET created_at = {stale_ts} WHERE build_id = '{job_one}' RETURNING status"
+        ),
+    )
+    .await?;
+    client
+        .create_build_job(quota_team.id, job_two.clone(), quota_target.clone())
+        .await?;
+    // Transitioning job_two to building keeps blocking job_three even if backdated.
+    client
+        .update_build_job(
+            job_two.clone(),
+            BuildJobTransition::Start {
+                owner_node_id: Some("node-a".into()),
+            },
+        )
+        .await?;
+    sql_rows(
+        database,
+        &format!(
+            "UPDATE build_jobs SET created_at = {stale_ts} WHERE build_id = '{job_two}' RETURNING status"
+        ),
+    )
+    .await?;
+    assert!(matches!(
+        client
+            .create_build_job(quota_team.id, SnapshotId::generate(), quota_target.clone())
+            .await,
+        Err(MetaError::BuildConcurrencyLimitReached { limit: 1 })
+    ));
+    // Finishing job_two frees the concurrency slot.
+    client
+        .update_build_job(job_two, BuildJobTransition::Finish { image_digest: None })
+        .await?;
+    client
+        .create_build_job(quota_team.id, SnapshotId::generate(), quota_target)
+        .await?;
     Ok(())
 }
 

@@ -23,6 +23,8 @@ pub enum SandboxesColdPostResponse {
     Status400_BadRequest(models::Error),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -37,6 +39,8 @@ pub enum SandboxesGetResponse {
     Status401_AuthenticationError(models::Error),
     /// Bad request
     Status400_BadRequest(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -51,6 +55,8 @@ pub enum SandboxesMetricsGetResponse {
     Status400_BadRequest(models::Error),
     /// Authentication error
     Status401_AuthenticationError(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -70,6 +76,8 @@ pub enum SandboxesPostResponse {
     Status400_BadRequest(models::Error),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
     /// Service unavailable
@@ -92,6 +100,8 @@ pub enum SandboxesSandboxIdConnectPostResponse {
     Status404_NotFound(models::Error),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -142,6 +152,8 @@ pub enum SandboxesSandboxIdDeleteResponse {
     Status404_NotFound(models::Error),
     /// Authentication error
     Status401_AuthenticationError(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -156,6 +168,8 @@ pub enum SandboxesSandboxIdForkPostResponse {
     Status400_BadRequest(models::Error),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Not found
     Status404_NotFound(models::Error),
     /// Authentication error
@@ -252,6 +266,8 @@ pub enum SandboxesSandboxIdPausedRetentionPutResponse {
 pub enum SandboxesSandboxIdRefreshesPostResponse {
     /// Successfully refreshed the sandbox
     Status204_SuccessfullyRefreshedTheSandbox,
+    /// Bad request
+    Status400_BadRequest(models::Error),
     /// Authentication error
     Status401_AuthenticationError(models::Error),
     /// Not found
@@ -268,6 +284,8 @@ pub enum SandboxesSandboxIdResumePostResponse {
     Status201_TheSandboxWasResumedSuccessfully(models::Sandbox),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Not found
     Status404_NotFound(models::Error),
     /// Bad request
@@ -302,6 +320,8 @@ pub enum SandboxesSandboxIdSnapshotsPostResponse {
 pub enum SandboxesSandboxIdTimeoutPostResponse {
     /// Successfully set the sandbox timeout
     Status204_SuccessfullySetTheSandboxTimeout,
+    /// Bad request
+    Status400_BadRequest(models::Error),
     /// Authentication error
     Status401_AuthenticationError(models::Error),
     /// Not found
@@ -324,6 +344,8 @@ pub enum V2SandboxesGetResponse {
     Status401_AuthenticationError(models::Error),
     /// Bad request
     Status400_BadRequest(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -343,6 +365,8 @@ pub enum V2SandboxesPostResponse {
     Status400_BadRequest(models::Error),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
     /// Service unavailable
@@ -365,6 +389,8 @@ pub enum V2SandboxesSandboxIdConnectPostResponse {
     Status404_NotFound(models::Error),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// Too many requests
+    Status429_TooManyRequests(models::Error),
     /// Server error
     Status500_ServerError(models::Error),
 }

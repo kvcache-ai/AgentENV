@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -17,7 +18,10 @@ import (
 const (
 	// nodeAuthPath is the runtime node route that reports who a credential
 	// authenticates as. Nodes own authentication; the gateway only asks.
-	nodeAuthPath = "/internal/auth"
+	nodeAuthPath         = "/internal/auth"
+	nodeFanoutPolicyPath = "/internal/auth/fanout-policy"
+	// Matches the seeded admin team (agentenv_domain::DEFAULT_TEAM_ID).
+	defaultTeamID = 1
 	// Nodes cache key lookups for up to a minute themselves, so a short
 	// lifetime here adds little to how long a revoked key keeps working.
 	teamKeyTTL = 10 * time.Second
@@ -31,7 +35,8 @@ type teamKey struct {
 	// key of a banned team.
 	status int
 	// admin marks a key of an admin team, which has the admin key's rights.
-	admin bool
+	admin  bool
+	teamID int64
 }
 
 type cachedTeamKey struct {
@@ -79,23 +84,27 @@ func (c *teamKeyCache) resolve(raw string, lookup func() (teamKey, error)) (team
 	return key, nil
 }
 
-// lookupTeamKey asks an active runtime node who raw authenticates as.
-func (s *Server) lookupTeamKey(ctx context.Context, raw string) (teamKey, error) {
+// queryNodeAuth forwards only credentials and the optional effective team.
+// Runtime nodes own both authentication and the metadata catalog.
+func (s *Server) queryNodeAuth(ctx context.Context, path, raw string, asTeam []string, out any) (int, error) {
 	rpcStart := time.Now()
 	scheduled, err := s.scheduler.Schedule(ctx, &schedulerv1.ScheduleRequest{SandboxAgnostic: true})
 	recordGatewaySchedulerRPC("Schedule", rpcStart, err)
 	if err != nil {
-		return teamKey{}, fmt.Errorf("select a node: %w", err)
+		return 0, fmt.Errorf("select a node: %w", err)
 	}
-	target, err := joinUpstream(scheduled.GetNode().GetEndpoint(), nodeAuthPath, nodeAuthPath, "")
+	target, err := joinUpstream(scheduled.GetNode().GetEndpoint(), path, path, "")
 	if err != nil {
-		return teamKey{}, fmt.Errorf("build node auth URL: %w", err)
+		return 0, fmt.Errorf("build node auth URL: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return teamKey{}, fmt.Errorf("build node auth request: %w", err)
+		return 0, fmt.Errorf("build node auth request: %w", err)
 	}
 	req.Header.Set(headerAPIKey, raw)
+	for _, value := range asTeam {
+		req.Header.Add(headerTeamID, value)
+	}
 	req.Header.Set("Accept", "application/json")
 
 	client := *s.httpClient
@@ -105,26 +114,35 @@ func (s *Server) lookupTeamKey(ctx context.Context, raw string) (teamKey, error)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return teamKey{}, fmt.Errorf("request node auth: %w", err)
+		return 0, fmt.Errorf("request node auth: %w", err)
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return teamKey{status: resp.StatusCode}, nil
+		return resp.StatusCode, nil
 	case http.StatusOK:
-		var identity struct {
-			TeamID string `json:"teamID"`
-			Admin  bool   `json:"admin"`
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(out); err != nil {
+			return 0, fmt.Errorf("decode node auth response: %w", err)
 		}
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&identity); err != nil {
-			return teamKey{}, fmt.Errorf("decode node auth response: %w", err)
-		}
-		if identity.TeamID == "" {
-			return teamKey{}, errors.New("node auth response names no team")
-		}
-		return teamKey{status: http.StatusOK, admin: identity.Admin}, nil
+		return http.StatusOK, nil
 	default:
-		return teamKey{}, fmt.Errorf("node auth returned status %d", resp.StatusCode)
+		return 0, fmt.Errorf("node auth returned status %d", resp.StatusCode)
 	}
+}
+
+func (s *Server) lookupTeamKey(ctx context.Context, raw string, asTeam []string) (teamKey, error) {
+	var identity struct {
+		TeamID string `json:"teamID"`
+		Admin  bool   `json:"admin"`
+	}
+	status, err := s.queryNodeAuth(ctx, nodeAuthPath, raw, asTeam, &identity)
+	if err != nil || status != http.StatusOK {
+		return teamKey{status: status}, err
+	}
+	id, err := strconv.ParseInt(identity.TeamID, 10, 64)
+	if err != nil || id <= 0 {
+		return teamKey{}, errors.New("node auth response names no valid team")
+	}
+	return teamKey{status: status, admin: identity.Admin, teamID: id}, nil
 }

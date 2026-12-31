@@ -13613,6 +13613,12 @@ pub struct UnstableAdminTeamsTeamIdPatchPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct UnstableTeamsTeamIdLimitsGetPathParams {
+    pub team_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct AdminTeam {
     /// ID of the team
     #[serde(rename = "id")]
@@ -15662,37 +15668,37 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TeamApiKey> 
     }
 }
 
-/// The team's effective resource limits
+/// The team's effective resource limits. Null means unlimited.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct TeamLimits {
-    /// Maximum timeout per request, in hours
+    /// Maximum continuous sandbox execution length, in hours
     #[serde(rename = "maxLengthHours")]
-    pub max_length_hours: i64,
+    pub max_length_hours: Nullable<i64>,
 
-    /// Maximum number of sandboxes running at once
+    /// Maximum number of sandboxes running at once (0 pauses all launches)
     #[serde(rename = "concurrentSandboxes")]
-    pub concurrent_sandboxes: i64,
+    pub concurrent_sandboxes: Nullable<i64>,
 
     /// Maximum number of template builds running at once
     #[serde(rename = "concurrentTemplateBuilds")]
-    pub concurrent_template_builds: i64,
+    pub concurrent_template_builds: Nullable<i64>,
 
     /// Maximum vCPUs per sandbox
     #[serde(rename = "maxVcpu")]
-    pub max_vcpu: i64,
+    pub max_vcpu: Nullable<i64>,
 
     /// Maximum memory per sandbox, in MiB
     #[serde(rename = "maxRamMb")]
-    pub max_ram_mb: i64,
+    pub max_ram_mb: Nullable<i64>,
 
-    /// Disk size per sandbox, in MiB
+    /// Maximum root disk size per sandbox or template, in MiB
     #[serde(rename = "diskMb")]
-    pub disk_mb: i64,
+    pub disk_mb: Nullable<i64>,
 
     /// Number of days sandbox events are kept
     #[serde(rename = "eventsTtlDays")]
-    pub events_ttl_days: i64,
+    pub events_ttl_days: Nullable<i64>,
 
     /// Free disk space a template build gets when it requests none, in MiB
     #[serde(rename = "defaultFreeDiskSizeMb")]
@@ -15700,36 +15706,36 @@ pub struct TeamLimits {
 
     /// Maximum free disk space a template build may request, in MiB
     #[serde(rename = "maxFreeDiskSizeMb")]
-    pub max_free_disk_size_mb: i64,
+    pub max_free_disk_size_mb: Nullable<i64>,
 
     /// Requests per second the team may make to list endpoints
     #[serde(rename = "apiTeamRpsList")]
-    pub api_team_rps_list: i64,
+    pub api_team_rps_list: Nullable<i64>,
 
     /// Requests per second the team may make to delete endpoints
     #[serde(rename = "apiTeamRpsDelete")]
-    pub api_team_rps_delete: i64,
+    pub api_team_rps_delete: Nullable<i64>,
 
     /// Maximum number of secrets the team may store
     #[serde(rename = "maxSecrets")]
-    pub max_secrets: i64,
+    pub max_secrets: Nullable<i64>,
 }
 
 impl TeamLimits {
     #[allow(clippy::new_without_default, clippy::too_many_arguments)]
     pub fn new(
-        max_length_hours: i64,
-        concurrent_sandboxes: i64,
-        concurrent_template_builds: i64,
-        max_vcpu: i64,
-        max_ram_mb: i64,
-        disk_mb: i64,
-        events_ttl_days: i64,
+        max_length_hours: Nullable<i64>,
+        concurrent_sandboxes: Nullable<i64>,
+        concurrent_template_builds: Nullable<i64>,
+        max_vcpu: Nullable<i64>,
+        max_ram_mb: Nullable<i64>,
+        disk_mb: Nullable<i64>,
+        events_ttl_days: Nullable<i64>,
         default_free_disk_size_mb: i64,
-        max_free_disk_size_mb: i64,
-        api_team_rps_list: i64,
-        api_team_rps_delete: i64,
-        max_secrets: i64,
+        max_free_disk_size_mb: Nullable<i64>,
+        api_team_rps_list: Nullable<i64>,
+        api_team_rps_delete: Nullable<i64>,
+        max_secrets: Nullable<i64>,
     ) -> TeamLimits {
         TeamLimits {
             max_length_hours,
@@ -15755,29 +15761,73 @@ impl std::fmt::Display for TeamLimits {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let params: Vec<Option<String>> = vec![
             Some("maxLengthHours".to_string()),
-            Some(self.max_length_hours.to_string()),
+            Some(
+                self.max_length_hours
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("concurrentSandboxes".to_string()),
-            Some(self.concurrent_sandboxes.to_string()),
+            Some(
+                self.concurrent_sandboxes
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("concurrentTemplateBuilds".to_string()),
-            Some(self.concurrent_template_builds.to_string()),
+            Some(
+                self.concurrent_template_builds
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("maxVcpu".to_string()),
-            Some(self.max_vcpu.to_string()),
+            Some(
+                self.max_vcpu
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("maxRamMb".to_string()),
-            Some(self.max_ram_mb.to_string()),
+            Some(
+                self.max_ram_mb
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("diskMb".to_string()),
-            Some(self.disk_mb.to_string()),
+            Some(
+                self.disk_mb
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("eventsTtlDays".to_string()),
-            Some(self.events_ttl_days.to_string()),
+            Some(
+                self.events_ttl_days
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("defaultFreeDiskSizeMb".to_string()),
             Some(self.default_free_disk_size_mb.to_string()),
             Some("maxFreeDiskSizeMb".to_string()),
-            Some(self.max_free_disk_size_mb.to_string()),
+            Some(
+                self.max_free_disk_size_mb
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("apiTeamRpsList".to_string()),
-            Some(self.api_team_rps_list.to_string()),
+            Some(
+                self.api_team_rps_list
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("apiTeamRpsDelete".to_string()),
-            Some(self.api_team_rps_delete.to_string()),
+            Some(
+                self.api_team_rps_delete
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
             Some("maxSecrets".to_string()),
-            Some(self.max_secrets.to_string()),
+            Some(
+                self.max_secrets
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
         ];
 
         write!(
@@ -15832,54 +15882,76 @@ impl std::str::FromStr for TeamLimits {
             if let Some(key) = key_result {
                 #[allow(clippy::match_single_binding)]
                 match key {
-                    #[allow(clippy::redundant_clone)]
-                    "maxLengthHours" => intermediate_rep.max_length_hours.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "concurrentSandboxes" => intermediate_rep.concurrent_sandboxes.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "concurrentTemplateBuilds" => intermediate_rep.concurrent_template_builds.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "maxVcpu" => intermediate_rep.max_vcpu.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "maxRamMb" => intermediate_rep.max_ram_mb.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "diskMb" => intermediate_rep.disk_mb.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "eventsTtlDays" => intermediate_rep.events_ttl_days.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
+                    "maxLengthHours" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
+                    "concurrentSandboxes" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
+                    "concurrentTemplateBuilds" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
+                    "maxVcpu" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
+                    "maxRamMb" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
+                    "diskMb" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
+                    "eventsTtlDays" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
                     #[allow(clippy::redundant_clone)]
                     "defaultFreeDiskSizeMb" => intermediate_rep.default_free_disk_size_mb.push(
                         <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
-                    #[allow(clippy::redundant_clone)]
-                    "maxFreeDiskSizeMb" => intermediate_rep.max_free_disk_size_mb.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "apiTeamRpsList" => intermediate_rep.api_team_rps_list.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "apiTeamRpsDelete" => intermediate_rep.api_team_rps_delete.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "maxSecrets" => intermediate_rep.max_secrets.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
+                    "maxFreeDiskSizeMb" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
+                    "apiTeamRpsList" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
+                    "apiTeamRpsDelete" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
+                    "maxSecrets" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in TeamLimits"
+                                .to_string(),
+                        );
+                    }
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing TeamLimits".to_string(),
@@ -15894,66 +15966,44 @@ impl std::str::FromStr for TeamLimits {
 
         // Use the intermediate representation to return the struct
         std::result::Result::Ok(TeamLimits {
-            max_length_hours: intermediate_rep
-                .max_length_hours
-                .into_iter()
-                .next()
-                .ok_or_else(|| "maxLengthHours missing in TeamLimits".to_string())?,
-            concurrent_sandboxes: intermediate_rep
-                .concurrent_sandboxes
-                .into_iter()
-                .next()
-                .ok_or_else(|| "concurrentSandboxes missing in TeamLimits".to_string())?,
-            concurrent_template_builds: intermediate_rep
-                .concurrent_template_builds
-                .into_iter()
-                .next()
-                .ok_or_else(|| "concurrentTemplateBuilds missing in TeamLimits".to_string())?,
-            max_vcpu: intermediate_rep
-                .max_vcpu
-                .into_iter()
-                .next()
-                .ok_or_else(|| "maxVcpu missing in TeamLimits".to_string())?,
-            max_ram_mb: intermediate_rep
-                .max_ram_mb
-                .into_iter()
-                .next()
-                .ok_or_else(|| "maxRamMb missing in TeamLimits".to_string())?,
-            disk_mb: intermediate_rep
-                .disk_mb
-                .into_iter()
-                .next()
-                .ok_or_else(|| "diskMb missing in TeamLimits".to_string())?,
-            events_ttl_days: intermediate_rep
-                .events_ttl_days
-                .into_iter()
-                .next()
-                .ok_or_else(|| "eventsTtlDays missing in TeamLimits".to_string())?,
+            max_length_hours: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
+            concurrent_sandboxes: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
+            concurrent_template_builds: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
+            max_vcpu: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
+            max_ram_mb: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
+            disk_mb: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
+            events_ttl_days: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
             default_free_disk_size_mb: intermediate_rep
                 .default_free_disk_size_mb
                 .into_iter()
                 .next()
                 .ok_or_else(|| "defaultFreeDiskSizeMb missing in TeamLimits".to_string())?,
-            max_free_disk_size_mb: intermediate_rep
-                .max_free_disk_size_mb
-                .into_iter()
-                .next()
-                .ok_or_else(|| "maxFreeDiskSizeMb missing in TeamLimits".to_string())?,
-            api_team_rps_list: intermediate_rep
-                .api_team_rps_list
-                .into_iter()
-                .next()
-                .ok_or_else(|| "apiTeamRpsList missing in TeamLimits".to_string())?,
-            api_team_rps_delete: intermediate_rep
-                .api_team_rps_delete
-                .into_iter()
-                .next()
-                .ok_or_else(|| "apiTeamRpsDelete missing in TeamLimits".to_string())?,
-            max_secrets: intermediate_rep
-                .max_secrets
-                .into_iter()
-                .next()
-                .ok_or_else(|| "maxSecrets missing in TeamLimits".to_string())?,
+            max_free_disk_size_mb: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
+            api_team_rps_list: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
+            api_team_rps_delete: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
+            max_secrets: std::result::Result::Err(
+                "Nullable types not supported in TeamLimits".to_string(),
+            )?,
         })
     }
 }
@@ -16000,37 +16050,88 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TeamLimits> 
     }
 }
 
-/// Set only the supplied limits. Zero clears a limit.
+/// Set or clear only the supplied limits. Null clears a limit to unlimited; 0 on concurrentSandboxes pauses all sandbox launches.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 #[serde(deny_unknown_fields)]
 pub struct TeamLimitsPatch {
+    /// Maximum continuous sandbox execution length, in hours
+    #[serde(rename = "maxLengthHours")]
+    #[validate(range(min = 1u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_length_hours: Option<Nullable<u64>>,
+
+    /// Maximum number of sandboxes running at once (0 pauses all launches)
+    #[serde(rename = "concurrentSandboxes")]
+    #[validate(range(min = 0u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concurrent_sandboxes: Option<Nullable<u64>>,
+
+    /// Maximum number of template builds running at once
+    #[serde(rename = "concurrentTemplateBuilds")]
+    #[validate(range(min = 1u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concurrent_template_builds: Option<Nullable<u64>>,
+
     /// Maximum vCPUs per sandbox
     #[serde(rename = "maxVcpu")]
-    #[validate(range(min = 0u64))]
+    #[validate(range(min = 1u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_vcpu: Option<u64>,
+    pub max_vcpu: Option<Nullable<u64>>,
 
     /// Maximum memory per sandbox, in MiB
     #[serde(rename = "maxRamMb")]
-    #[validate(range(min = 0u64))]
+    #[validate(range(min = 1u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_ram_mb: Option<u64>,
+    pub max_ram_mb: Option<Nullable<u64>>,
 
-    /// Maximum timeout per request, in hours
-    #[serde(rename = "maxLengthHours")]
-    #[validate(range(min = 0u64))]
+    /// Maximum root disk size per sandbox or template, in MiB
+    #[serde(rename = "diskMb")]
+    #[validate(range(min = 1u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_length_hours: Option<u64>,
+    pub disk_mb: Option<Nullable<u64>>,
+
+    /// Requests per second the team may make to list endpoints
+    #[serde(rename = "apiTeamRpsList")]
+    #[validate(range(min = 1u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_team_rps_list: Option<Nullable<u64>>,
+
+    /// Requests per second the team may make to delete endpoints
+    #[serde(rename = "apiTeamRpsDelete")]
+    #[validate(range(min = 1u64))]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_team_rps_delete: Option<Nullable<u64>>,
 }
 
 impl TeamLimitsPatch {
     #[allow(clippy::new_without_default, clippy::too_many_arguments)]
     pub fn new() -> TeamLimitsPatch {
         TeamLimitsPatch {
+            max_length_hours: None,
+            concurrent_sandboxes: None,
+            concurrent_template_builds: None,
             max_vcpu: None,
             max_ram_mb: None,
-            max_length_hours: None,
+            disk_mb: None,
+            api_team_rps_list: None,
+            api_team_rps_delete: None,
         }
     }
 }
@@ -16041,15 +16142,84 @@ impl TeamLimitsPatch {
 impl std::fmt::Display for TeamLimitsPatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let params: Vec<Option<String>> = vec![
-            self.max_vcpu
-                .as_ref()
-                .map(|max_vcpu| ["maxVcpu".to_string(), max_vcpu.to_string()].join(",")),
-            self.max_ram_mb
-                .as_ref()
-                .map(|max_ram_mb| ["maxRamMb".to_string(), max_ram_mb.to_string()].join(",")),
             self.max_length_hours.as_ref().map(|max_length_hours| {
-                ["maxLengthHours".to_string(), max_length_hours.to_string()].join(",")
+                [
+                    "maxLengthHours".to_string(),
+                    max_length_hours
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
             }),
+            self.concurrent_sandboxes
+                .as_ref()
+                .map(|concurrent_sandboxes| {
+                    [
+                        "concurrentSandboxes".to_string(),
+                        concurrent_sandboxes
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
+            self.concurrent_template_builds
+                .as_ref()
+                .map(|concurrent_template_builds| {
+                    [
+                        "concurrentTemplateBuilds".to_string(),
+                        concurrent_template_builds
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
+            self.max_vcpu.as_ref().map(|max_vcpu| {
+                [
+                    "maxVcpu".to_string(),
+                    max_vcpu
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            self.max_ram_mb.as_ref().map(|max_ram_mb| {
+                [
+                    "maxRamMb".to_string(),
+                    max_ram_mb
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            self.disk_mb.as_ref().map(|disk_mb| {
+                [
+                    "diskMb".to_string(),
+                    disk_mb
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            self.api_team_rps_list.as_ref().map(|api_team_rps_list| {
+                [
+                    "apiTeamRpsList".to_string(),
+                    api_team_rps_list
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            self.api_team_rps_delete
+                .as_ref()
+                .map(|api_team_rps_delete| {
+                    [
+                        "apiTeamRpsDelete".to_string(),
+                        api_team_rps_delete
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
         ];
 
         write!(
@@ -16071,9 +16241,14 @@ impl std::str::FromStr for TeamLimitsPatch {
         #[derive(Default)]
         #[allow(dead_code)]
         struct IntermediateRep {
+            pub max_length_hours: Vec<u64>,
+            pub concurrent_sandboxes: Vec<u64>,
+            pub concurrent_template_builds: Vec<u64>,
             pub max_vcpu: Vec<u64>,
             pub max_ram_mb: Vec<u64>,
-            pub max_length_hours: Vec<u64>,
+            pub disk_mb: Vec<u64>,
+            pub api_team_rps_list: Vec<u64>,
+            pub api_team_rps_delete: Vec<u64>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -16095,17 +16270,37 @@ impl std::str::FromStr for TeamLimitsPatch {
             if let Some(key) = key_result {
                 #[allow(clippy::match_single_binding)]
                 match key {
-                    #[allow(clippy::redundant_clone)]
-                    "maxVcpu" => intermediate_rep.max_vcpu.push(
-                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    "maxLengthHours" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in TeamLimitsPatch"
+                            .to_string(),
                     ),
-                    #[allow(clippy::redundant_clone)]
-                    "maxRamMb" => intermediate_rep.max_ram_mb.push(
-                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    "concurrentSandboxes" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in TeamLimitsPatch"
+                            .to_string(),
                     ),
-                    #[allow(clippy::redundant_clone)]
-                    "maxLengthHours" => intermediate_rep.max_length_hours.push(
-                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    "concurrentTemplateBuilds" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in TeamLimitsPatch"
+                            .to_string(),
+                    ),
+                    "maxVcpu" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in TeamLimitsPatch"
+                            .to_string(),
+                    ),
+                    "maxRamMb" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in TeamLimitsPatch"
+                            .to_string(),
+                    ),
+                    "diskMb" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in TeamLimitsPatch"
+                            .to_string(),
+                    ),
+                    "apiTeamRpsList" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in TeamLimitsPatch"
+                            .to_string(),
+                    ),
+                    "apiTeamRpsDelete" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in TeamLimitsPatch"
+                            .to_string(),
                     ),
                     _ => {
                         return std::result::Result::Err(
@@ -16121,9 +16316,30 @@ impl std::str::FromStr for TeamLimitsPatch {
 
         // Use the intermediate representation to return the struct
         std::result::Result::Ok(TeamLimitsPatch {
-            max_vcpu: intermediate_rep.max_vcpu.into_iter().next(),
-            max_ram_mb: intermediate_rep.max_ram_mb.into_iter().next(),
-            max_length_hours: intermediate_rep.max_length_hours.into_iter().next(),
+            max_length_hours: std::result::Result::Err(
+                "Nullable types not supported in TeamLimitsPatch".to_string(),
+            )?,
+            concurrent_sandboxes: std::result::Result::Err(
+                "Nullable types not supported in TeamLimitsPatch".to_string(),
+            )?,
+            concurrent_template_builds: std::result::Result::Err(
+                "Nullable types not supported in TeamLimitsPatch".to_string(),
+            )?,
+            max_vcpu: std::result::Result::Err(
+                "Nullable types not supported in TeamLimitsPatch".to_string(),
+            )?,
+            max_ram_mb: std::result::Result::Err(
+                "Nullable types not supported in TeamLimitsPatch".to_string(),
+            )?,
+            disk_mb: std::result::Result::Err(
+                "Nullable types not supported in TeamLimitsPatch".to_string(),
+            )?,
+            api_team_rps_list: std::result::Result::Err(
+                "Nullable types not supported in TeamLimitsPatch".to_string(),
+            )?,
+            api_team_rps_delete: std::result::Result::Err(
+                "Nullable types not supported in TeamLimitsPatch".to_string(),
+            )?,
         })
     }
 }

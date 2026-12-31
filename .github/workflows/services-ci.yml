@@ -7,6 +7,7 @@ on:
       - "services/**"
       - "deploy/**"
       - "src/api/openapi.yml"
+      - "src/api/testdata/gcra.json"
       - "src/api/testdata/pagination.json"
       - ".github/workflows/services-ci.yml"
   push:
@@ -14,6 +15,7 @@ on:
       - "services/**"
       - "deploy/**"
       - "src/api/openapi.yml"
+      - "src/api/testdata/gcra.json"
       - "src/api/testdata/pagination.json"
       - ".github/workflows/services-ci.yml"
 

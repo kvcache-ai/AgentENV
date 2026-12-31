@@ -4,12 +4,13 @@
 //! `POST /api-keys`, which issues a key for the authenticated team.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use agentenv_domain::{
-    ApiKeyHash, ApiKeyRecord, NewApiKey, TeamId, TeamLimits, TeamLimitsUpdate, TeamRecord,
-    TeamSlug, TeamUpdate,
+    ApiKeyHash, ApiKeyRecord, LimitPatch, NewApiKey, TeamId, TeamLimits, TeamLimitsUpdate,
+    TeamRecord, TeamSlug, TeamUpdate,
 };
-use agentenv_http_server::{apis::api_keys::*, apis::teams::*, models};
+use agentenv_http_server::{apis::api_keys::*, apis::teams::*, models, types::Nullable};
 use async_trait::async_trait;
 use axum_extra::extract::CookieJar;
 use chrono::{DateTime, Utc};
@@ -21,8 +22,6 @@ use super::auth::TEAM_KEY_PREFIX;
 use super::error::ApiError;
 use super::ApiImpl;
 
-/// `0` represents an unset / disabled limit in E2B integer limit fields.
-const UNLIMITED_LIMIT: i64 = 0;
 const DEFAULT_TEAM_LIST_LIMIT: u32 = 50;
 
 /// Maps an error onto the responses an operation declares; any other error is a 500.
@@ -70,7 +69,7 @@ fn admin_team_model(team: TeamRecord) -> models::AdminTeam {
 
 fn admin_team_list_item(
     team: TeamRecord,
-    include_running_sandboxes: bool,
+    running_sandbox_count: Option<u64>,
 ) -> models::AdminTeamListItem {
     models::AdminTeamListItem {
         id: team.id.to_string(),
@@ -80,7 +79,7 @@ fn admin_team_list_item(
         is_blocked: false,
         created_at: datetime(team.created_at_unix_ms),
         member_count: 0,
-        running_sandbox_count: include_running_sandboxes.then_some(0),
+        running_sandbox_count,
         is_admin: Some(team.is_admin),
     }
 }
@@ -105,27 +104,36 @@ fn key_model(key: ApiKeyRecord) -> models::TeamApiKey {
     }
 }
 
-fn effective_limit(limit: Option<u64>) -> i64 {
-    limit
-        .and_then(|value| i64::try_from(value).ok())
-        .unwrap_or(UNLIMITED_LIMIT)
+fn nullable_limit(limit: Option<u64>) -> Nullable<i64> {
+    match limit.and_then(|value| i64::try_from(value).ok()) {
+        Some(value) => Nullable::Present(value),
+        None => Nullable::Null,
+    }
+}
+
+fn patch_limit_field(field: Option<Nullable<u64>>) -> LimitPatch {
+    match field {
+        None => LimitPatch::Unchanged,
+        Some(Nullable::Null) => LimitPatch::Clear,
+        Some(Nullable::Present(value)) => LimitPatch::Set(value),
+    }
 }
 
 fn limits_response(limits: TeamLimits) -> models::TeamLimitsResponse {
     models::TeamLimitsResponse {
         limits: models::TeamLimits {
-            max_length_hours: effective_limit(limits.max_length_hours),
-            concurrent_sandboxes: UNLIMITED_LIMIT,
-            concurrent_template_builds: UNLIMITED_LIMIT,
-            max_vcpu: effective_limit(limits.max_vcpu),
-            max_ram_mb: effective_limit(limits.max_ram_mb),
-            disk_mb: UNLIMITED_LIMIT,
-            events_ttl_days: UNLIMITED_LIMIT,
+            max_length_hours: nullable_limit(limits.max_length_hours),
+            concurrent_sandboxes: nullable_limit(limits.concurrent_sandboxes),
+            concurrent_template_builds: nullable_limit(limits.concurrent_template_builds),
+            max_vcpu: nullable_limit(limits.max_vcpu),
+            max_ram_mb: nullable_limit(limits.max_ram_mb),
+            disk_mb: nullable_limit(limits.disk_mb),
+            events_ttl_days: Nullable::Null,
             default_free_disk_size_mb: 0,
-            max_free_disk_size_mb: UNLIMITED_LIMIT,
-            api_team_rps_list: UNLIMITED_LIMIT,
-            api_team_rps_delete: UNLIMITED_LIMIT,
-            max_secrets: UNLIMITED_LIMIT,
+            max_free_disk_size_mb: Nullable::Null,
+            api_team_rps_list: nullable_limit(limits.api_team_rps_list),
+            api_team_rps_delete: nullable_limit(limits.api_team_rps_delete),
+            max_secrets: Nullable::Null,
         },
     }
 }
@@ -145,6 +153,7 @@ fn newer_first(a: &TeamRecord, b: &TeamRecord) -> Ordering {
 fn filter_and_page_teams(
     teams: Vec<TeamRecord>,
     query: &models::UnstableAdminTeamsGetQueryParams,
+    running_counts: Option<&HashMap<TeamId, u64>>,
 ) -> models::AdminTeamList {
     let search = query
         .search
@@ -187,6 +196,11 @@ fn filter_and_page_teams(
 
     let desc = !matches!(query.sort_order, Some(models::OrderDirection::Asc));
     let orient = |ord: Ordering| if desc { ord.reverse() } else { ord };
+    let running_of = |team: &TeamRecord| {
+        running_counts
+            .and_then(|counts| counts.get(&team.id).copied())
+            .unwrap_or(0)
+    };
     matching.sort_by(|a, b| match query.sort_by {
         None => newer_first(a, b),
         Some(models::AdminTeamListSortField::Name) => {
@@ -198,7 +212,9 @@ fn filter_and_page_teams(
         Some(models::AdminTeamListSortField::CreatedAt) => {
             orient(a.created_at_unix_ms.cmp(&b.created_at_unix_ms)).then_with(|| newer_first(a, b))
         }
-        Some(models::AdminTeamListSortField::RunningSandboxes) => newer_first(a, b),
+        Some(models::AdminTeamListSortField::RunningSandboxes) => {
+            orient(running_of(a).cmp(&running_of(b))).then_with(|| newer_first(a, b))
+        }
     });
 
     let total = i64::try_from(matching.len()).unwrap_or(i64::MAX);
@@ -212,7 +228,10 @@ fn filter_and_page_teams(
         .into_iter()
         .skip(offset)
         .take(limit)
-        .map(|team| admin_team_list_item(team, by_running))
+        .map(|team| {
+            let count = by_running.then(|| running_of(&team));
+            admin_team_list_item(team, count)
+        })
         .collect();
     models::AdminTeamList { items, total }
 }
@@ -326,9 +345,21 @@ impl Teams<()> for ApiImpl {
         _claims: &Self::Claims,
         query_params: &models::UnstableAdminTeamsGetQueryParams,
     ) -> Result<UnstableAdminTeamsGetResponse, ()> {
+        let running_counts = if matches!(
+            query_params.sort_by,
+            Some(models::AdminTeamListSortField::RunningSandboxes)
+        ) {
+            Some(
+                self.team_limits
+                    .running_sandbox_counts(self.orchestrator.as_ref())
+                    .await,
+            )
+        } else {
+            None
+        };
         Ok(match self.meta().list_teams().await {
             Ok(teams) => UnstableAdminTeamsGetResponse::Status200_MatchingTeams(
-                filter_and_page_teams(teams, query_params),
+                filter_and_page_teams(teams, query_params, running_counts.as_ref()),
             ),
             Err(error) => UnstableAdminTeamsGetResponse::Status500_ServerError(
                 ApiError::from(error).into_server_error_model(),
@@ -470,17 +501,25 @@ impl Teams<()> for ApiImpl {
         let updated = async {
             let id = parse_team_id(&path_params.team_id)?;
             let update = TeamLimitsUpdate {
-                max_vcpu: body.max_vcpu,
-                max_ram_mb: body.max_ram_mb,
-                max_length_hours: body.max_length_hours,
+                max_vcpu: patch_limit_field(body.max_vcpu),
+                max_ram_mb: patch_limit_field(body.max_ram_mb),
+                max_length_hours: patch_limit_field(body.max_length_hours),
+                concurrent_sandboxes: patch_limit_field(body.concurrent_sandboxes),
+                concurrent_template_builds: patch_limit_field(body.concurrent_template_builds),
+                disk_mb: patch_limit_field(body.disk_mb),
+                api_team_rps_list: patch_limit_field(body.api_team_rps_list),
+                api_team_rps_delete: patch_limit_field(body.api_team_rps_delete),
             };
-            if update == TeamLimitsUpdate::default() {
+            if update.is_empty() {
                 return Err(ApiError::bad_request("provide at least one limit"));
             }
-            self.meta()
+            let limits = self
+                .meta()
                 .update_team_limits(id, update)
                 .await?
-                .ok_or_else(team_not_found)
+                .ok_or_else(team_not_found)?;
+            self.team_limits.invalidate(id);
+            Ok(limits)
         };
         Ok(match updated.await {
             Ok(limits) => UnstableAdminTeamsTeamIdLimitsPatchResponse::Status200_UpdatedTeamLimits(
@@ -521,6 +560,44 @@ impl Teams<()> for ApiImpl {
                 error,
                 BadRequest => Status400_BadRequest,
                 NotFound => Status404_NotFound,
+            ),
+        })
+    }
+
+    async fn unstable_teams_team_id_limits_get(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::UnstableTeamsTeamIdLimitsGetPathParams,
+    ) -> Result<UnstableTeamsTeamIdLimitsGetResponse, ()> {
+        let limits = async {
+            let target_id = parse_team_id(&path_params.team_id)?;
+            if !claims.admin && claims.team.id != target_id {
+                return Err(ApiError::forbidden(
+                    "team API key can only read its own team limits",
+                ));
+            }
+            let team = self.existing_team(&path_params.team_id).await?;
+            self.team_limits
+                .get_limits(team.id)
+                .await
+                .map_err(ApiError::from)
+        };
+        Ok(match limits.await {
+            Ok(limits) => {
+                UnstableTeamsTeamIdLimitsGetResponse::Status200_SuccessfullyReturnedTheTeamLimits(
+                    limits_response(limits),
+                )
+            }
+            Err(error) => error_response!(
+                UnstableTeamsTeamIdLimitsGetResponse,
+                error,
+                BadRequest => Status400_BadRequest,
+                Forbidden => Status403_Forbidden,
+                NotFound => Status404_NotFound,
+                TooManyRequests => Status429_TooManyRequests,
             ),
         })
     }

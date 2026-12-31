@@ -14,6 +14,7 @@ pub(super) struct CreateLaunchPlan {
     pub launch_config: SandboxLaunchConfig,
     pub metadata: SandboxMetadata,
     pub timeout: NewTimeout,
+    pub max_disk_mib: Option<u64>,
 }
 
 pub(super) enum CreateLaunchSource {
@@ -52,6 +53,7 @@ impl LaunchPlan {
             launch_config,
             metadata,
             timeout,
+            max_disk_mib: None,
         }))
     }
 
@@ -70,7 +72,22 @@ impl LaunchPlan {
             launch_config,
             metadata,
             timeout,
+            max_disk_mib: None,
         }))
+    }
+
+    pub(super) fn with_max_disk_mib(mut self, max_disk_mib: Option<u64>) -> Self {
+        if let Self::Create(plan) = &mut self {
+            plan.max_disk_mib = max_disk_mib;
+        }
+        self
+    }
+
+    pub(super) fn max_disk_mib(&self) -> Option<u64> {
+        match self {
+            Self::Create(plan) => plan.max_disk_mib,
+            Self::Resume(_) => None,
+        }
     }
 
     pub(super) fn for_resume(

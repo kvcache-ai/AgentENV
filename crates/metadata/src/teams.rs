@@ -1,7 +1,7 @@
 //! Teams, their API keys, and per-team limits.
 
 use agentenv_domain::{
-    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, TeamBan, TeamId, TeamLimits,
+    ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, LimitPatch, NewApiKey, TeamBan, TeamId, TeamLimits,
     TeamLimitsUpdate, TeamRecord, TeamRef, TeamSlug, TeamUpdate,
 };
 use uuid::Uuid;
@@ -14,6 +14,7 @@ use crate::{MetaError, MetaResult, MetaServer};
 
 const TEAM_COLS: &str =
     "team_id, slug, name, email, is_admin, is_banned, blocked_reason, created_at, updated_at";
+const LIMIT_COLS: &str = "max_vcpu, max_ram_mb, max_length_hours, concurrent_sandboxes, concurrent_template_builds, disk_mb, api_team_rps_list, api_team_rps_delete";
 const KEY_COLS: &str =
     "key_id, team_id, name, mask_prefix, mask_suffix, value_length, created_at, last_used_at";
 
@@ -68,11 +69,32 @@ fn validate_email(email: &str) -> MetaResult<()> {
     Ok(())
 }
 
-fn limit_to_sql(name: &str, value: Option<u64>) -> MetaResult<Option<i64>> {
-    value
-        .map(i64::try_from)
-        .transpose()
-        .map_err(|_| MetaError::invalid(format!("{name} exceeds the signed 64-bit range")))
+fn push_limit_patch(
+    q: &mut Sql,
+    column: &str,
+    field_name: &str,
+    patch: LimitPatch,
+    allow_zero: bool,
+) -> MetaResult<()> {
+    match patch {
+        LimitPatch::Unchanged => Ok(()),
+        LimitPatch::Clear => {
+            q.push(", ").push(column).push(" = NULL");
+            Ok(())
+        }
+        LimitPatch::Set(value) => {
+            if !allow_zero && value == 0 {
+                return Err(MetaError::invalid(format!(
+                    "{field_name} must be at least 1 (use null for unlimited)"
+                )));
+            }
+            let sql_val = i64::try_from(value).map_err(|_| {
+                MetaError::invalid(format!("{field_name} exceeds the signed 64-bit range"))
+            })?;
+            q.push(", ").push(column).push(" = ").push_bind(sql_val);
+            Ok(())
+        }
+    }
 }
 
 fn decode_limits(row: DbRow) -> MetaResult<TeamLimits> {
@@ -80,6 +102,11 @@ fn decode_limits(row: DbRow) -> MetaResult<TeamLimits> {
         max_vcpu: limit_from_sql(row.get(0)?)?,
         max_ram_mb: limit_from_sql(row.get(1)?)?,
         max_length_hours: limit_from_sql(row.get(2)?)?,
+        concurrent_sandboxes: limit_from_sql(row.get(3)?)?,
+        concurrent_template_builds: limit_from_sql(row.get(4)?)?,
+        disk_mb: limit_from_sql(row.get(5)?)?,
+        api_team_rps_list: limit_from_sql(row.get(6)?)?,
+        api_team_rps_delete: limit_from_sql(row.get(7)?)?,
     })
 }
 
@@ -352,10 +379,7 @@ impl MetaServer {
         let Some(row) = self
             .database
             .fetch_optional(
-                Sql::new(
-                    "SELECT max_vcpu, max_ram_mb, max_length_hours FROM teams WHERE team_id = $1",
-                )
-                .bind(team),
+                Sql::new(format!("SELECT {LIMIT_COLS} FROM teams WHERE team_id = $1")).bind(team),
             )
             .await
             .meta_err("get team limits")?
@@ -372,23 +396,49 @@ impl MetaServer {
         team: TeamId,
         update: TeamLimitsUpdate,
     ) -> MetaResult<Option<TeamLimits>> {
+        let mut q = Sql::new("UPDATE teams SET updated_at = $1").bind(now_unix_ms());
+        push_limit_patch(&mut q, "max_vcpu", "maxVcpu", update.max_vcpu, false)?;
+        push_limit_patch(&mut q, "max_ram_mb", "maxRamMb", update.max_ram_mb, false)?;
+        push_limit_patch(
+            &mut q,
+            "max_length_hours",
+            "maxLengthHours",
+            update.max_length_hours,
+            false,
+        )?;
+        push_limit_patch(
+            &mut q,
+            "concurrent_sandboxes",
+            "concurrentSandboxes",
+            update.concurrent_sandboxes,
+            true,
+        )?;
+        push_limit_patch(
+            &mut q,
+            "concurrent_template_builds",
+            "concurrentTemplateBuilds",
+            update.concurrent_template_builds,
+            false,
+        )?;
+        push_limit_patch(&mut q, "disk_mb", "diskMb", update.disk_mb, false)?;
+        push_limit_patch(
+            &mut q,
+            "api_team_rps_list",
+            "apiTeamRpsList",
+            update.api_team_rps_list,
+            false,
+        )?;
+        push_limit_patch(
+            &mut q,
+            "api_team_rps_delete",
+            "apiTeamRpsDelete",
+            update.api_team_rps_delete,
+            false,
+        )?;
+        q.push(" WHERE team_id = ").push_bind(team);
+        q.push(" RETURNING ").push(LIMIT_COLS);
         self.database
-            .fetch_optional(
-                Sql::new(
-                    "UPDATE teams
-                     SET max_vcpu = NULLIF(COALESCE($2, max_vcpu), 0),
-                         max_ram_mb = NULLIF(COALESCE($3, max_ram_mb), 0),
-                         max_length_hours = NULLIF(COALESCE($4, max_length_hours), 0),
-                         updated_at = $5
-                     WHERE team_id = $1
-                     RETURNING max_vcpu, max_ram_mb, max_length_hours",
-                )
-                .bind(team)
-                .bind(limit_to_sql("maxVcpu", update.max_vcpu)?)
-                .bind(limit_to_sql("maxRamMb", update.max_ram_mb)?)
-                .bind(limit_to_sql("maxLengthHours", update.max_length_hours)?)
-                .bind(now_unix_ms()),
-            )
+            .fetch_optional(q)
             .await
             .meta_err("update team limits")?
             .map(decode_limits)

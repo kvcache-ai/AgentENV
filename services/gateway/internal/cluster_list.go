@@ -80,26 +80,18 @@ type clusterListResult struct {
 	err    error
 }
 
-type clusterListStatusError struct {
-	statusCode int
-	message    string
-}
-
-func (e *clusterListStatusError) Error() string {
-	return e.message
-}
-
 func isClusterListRequest(r *http.Request) bool {
 	return r.Method == http.MethodGet && (r.URL.Path == "/sandboxes" || r.URL.Path == "/v2/sandboxes")
 }
 
-func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routingCtx context.Context) {
+func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routingCtx context.Context, teamID int64) {
 	allowPartial, err := parseClusterListAllowPartial(r)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("invalid %s: %v", headerAllowPartial, err), http.StatusBadRequest)
 		return
 	}
 
+	var limit *int
 	descending := true
 	if r.URL.Path == "/v2/sandboxes" {
 		var err error
@@ -108,8 +100,23 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 			http.Error(w, fmt.Sprintf("invalid order: %v", err), http.StatusBadRequest)
 			return
 		}
+		limit, err = parseClusterListLimit(r)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid limit: %v", err), http.StatusBadRequest)
+			return
+		}
+		if token := r.URL.Query().Get("nextToken"); token != "" {
+			if _, _, err := parseClusterListNextToken(token, descending); err != nil {
+				http.Error(w, fmt.Sprintf("invalid next token: %v", err), http.StatusBadRequest)
+				return
+			}
+		}
 	}
 
+	fanoutToken, ok := s.admitFanout(routingCtx, w, r, teamID)
+	if !ok {
+		return
+	}
 	rpcStart := time.Now()
 	resp, err := s.scheduler.ListNodes(routingCtx, &schedulerv1.ListNodesRequest{})
 	recordGatewaySchedulerRPC("ListNodes", rpcStart, err)
@@ -118,10 +125,10 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 		return
 	}
 
-	items, unreachable, err := s.fetchClusterList(routingCtx, r, resp.GetNodes(), descending, allowPartial)
+	items, unreachable, err := s.fetchClusterList(routingCtx, r, resp.GetNodes(), descending, allowPartial, fanoutToken)
 	if err != nil {
 		if statusErr, ok := clusterListRequestError(err); ok {
-			http.Error(w, statusErr.message, statusErr.statusCode)
+			writeUpstreamStatusError(w, statusErr)
 			return
 		}
 
@@ -151,12 +158,6 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 		return
 	}
 
-	limit, err := parseClusterListLimit(r)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid limit: %v", err), http.StatusBadRequest)
-		return
-	}
-
 	page, nextToken, err := paginateListedSandboxes(items, r.URL.Query().Get("nextToken"), limit, descending)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("invalid next token: %v", err), http.StatusBadRequest)
@@ -181,7 +182,7 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 // not decode. Two kinds of failure end the list with an error in both modes:
 // a node that answers 4xx, because the request itself is then wrong, and a
 // list that no node answered, because nothing is left to return.
-func (s *Server) fetchClusterList(ctx context.Context, incoming *http.Request, nodes []*schedulerv1.Node, descending, allowPartial bool) (items []listedSandbox, unreachable []clusterListResult, err error) {
+func (s *Server) fetchClusterList(ctx context.Context, incoming *http.Request, nodes []*schedulerv1.Node, descending, allowPartial bool, fanoutToken string) (items []listedSandbox, unreachable []clusterListResult, err error) {
 	if len(nodes) == 0 {
 		return nil, nil, fmt.Errorf("no scheduler nodes available")
 	}
@@ -198,7 +199,7 @@ func (s *Server) fetchClusterList(ctx context.Context, incoming *http.Request, n
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			items, err := s.fetchNodeClusterList(ctx, incoming, node)
+			items, err := s.fetchNodeClusterList(ctx, incoming, node, fanoutToken)
 			if err != nil {
 				// Send the failure before canceled peers can report their errors.
 				results <- clusterListResult{
@@ -252,7 +253,7 @@ func (s *Server) fetchClusterList(ctx context.Context, incoming *http.Request, n
 
 // fetchNodeClusterList reads the sandbox list of one node. The call, the read
 // of the body included, ends after clusterListNodeTimeout.
-func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Request, node *schedulerv1.Node) ([]listedSandbox, error) {
+func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Request, node *schedulerv1.Node, fanoutToken string) ([]listedSandbox, error) {
 	if s.clusterListNodeTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.clusterListNodeTimeout)
@@ -274,6 +275,7 @@ func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Reques
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 	req.Header = incoming.Header.Clone()
+	req.Header.Set(headerFanoutToken, fanoutToken)
 	req.Host = incoming.Host
 	injectForwardedHeaders(req.Header, incoming)
 
@@ -284,10 +286,7 @@ func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Reques
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &clusterListStatusError{
-			statusCode: resp.StatusCode,
-			message:    http.StatusText(resp.StatusCode),
-		}
+		return nil, readUpstreamStatusError(resp)
 	}
 
 	items := make([]listedSandbox, 0)
@@ -300,8 +299,8 @@ func (s *Server) fetchNodeClusterList(ctx context.Context, incoming *http.Reques
 // clusterListRequestError returns the 4xx answer of a node that err holds, if
 // any. A 4xx means that the request is wrong, so it fails the whole list in
 // every mode and the caller gets the node's status.
-func clusterListRequestError(err error) (*clusterListStatusError, bool) {
-	var statusErr *clusterListStatusError
+func clusterListRequestError(err error) (*upstreamStatusError, bool) {
+	var statusErr *upstreamStatusError
 	if errors.As(err, &statusErr) && statusErr.statusCode >= 400 && statusErr.statusCode < 500 {
 		return statusErr, true
 	}

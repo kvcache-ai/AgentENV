@@ -101,6 +101,7 @@ impl ObservabilityService {
             machine_info,
             sandbox_count: runtime.running_sandbox_count,
             sandbox_ids: self.orchestrator.list_sandbox_ids().await?,
+            active_team_sandboxes: self.orchestrator.active_team_sandboxes().await?,
             metrics: NodeMetricsSnapshot {
                 allocated_cpu: runtime.allocated_cpu,
                 allocated_memory_bytes: runtime.allocated_memory_bytes,

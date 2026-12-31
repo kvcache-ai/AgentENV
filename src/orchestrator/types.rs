@@ -67,6 +67,8 @@ pub enum SandboxLifecycleEventType {
 pub struct SandboxLifecycleEvent {
     pub event_type: SandboxLifecycleEventType,
     pub sandbox_id: SandboxId,
+    pub team_id: TeamId,
+    pub template_builder: bool,
     pub resources: SandboxResources,
 }
 
@@ -80,6 +82,20 @@ pub enum SandboxState {
     Pausing,
     Paused,
     Killing,
+}
+
+impl SandboxState {
+    pub const fn counts_as_active_quota(self) -> bool {
+        matches!(
+            self,
+            Self::Creating
+                | Self::Resuming
+                | Self::Running
+                | Self::Snapshotting
+                | Self::Forking
+                | Self::Pausing
+        )
+    }
 }
 
 impl Display for SandboxState {

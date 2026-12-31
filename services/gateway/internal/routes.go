@@ -91,6 +91,7 @@ var catalogRoutes = []catalogRoute{
 	{http.MethodGet, "/admin/teams/{teamID}/api-keys"},
 	{http.MethodPost, "/admin/teams/{teamID}/api-keys"},
 	{http.MethodDelete, "/admin/teams/{teamID}/api-keys/{apiKeyID}"},
+	{http.MethodGet, "/unstable/teams/{teamID}/limits"},
 	{http.MethodPost, "/unstable/admin/teams"},
 	{http.MethodGet, "/unstable/admin/teams"},
 	{http.MethodGet, "/unstable/admin/teams/{teamID}"},
