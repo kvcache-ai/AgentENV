@@ -156,6 +156,10 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, routi
 	}
 
 	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path == "/v2/sandboxes" {
+		w.Header().Add("Vary", "X-AgentENV-Extended-States")
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if r.URL.Path != "/v2/sandboxes" {
 		setUnreachableNodeHeaders(w.Header(), unreachableIDs)
 		s.writeJSON(w, http.StatusOK, items)

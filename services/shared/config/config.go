@@ -508,7 +508,7 @@ func defaultConfig(service string) Config {
 			HTTPListenAddr:           ":8080",
 			MetricsListenAddr:        ":9102",
 			SchedulerAddr:            "127.0.0.1:9090",
-			RequestTimeout:           30 * time.Second,
+			RequestTimeout:           90 * time.Second,
 			ReadHeaderTimeout:        DefaultHTTPReadHeaderTimeout,
 			IdleTimeout:              DefaultHTTPIdleTimeout,
 			ClusterListNodeTimeout:   DefaultGatewayClusterListNodeTimeout,

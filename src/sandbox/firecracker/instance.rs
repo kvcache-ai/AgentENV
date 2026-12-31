@@ -26,7 +26,7 @@ use tokio::time::{self, Duration, Instant};
 use tracing::{debug, trace, warn};
 
 use super::socket::UnixSocketClient;
-use crate::sandbox::GuestMetadata;
+use crate::sandbox::{GuestMetadata, ProbeOutcome, RuntimeProbe};
 
 /// Maximum size (in bytes) of the MMDS data store. The Firecracker default is
 /// 51200 (50 KiB); we raise it to 1 MiB to accommodate raw image configs
@@ -105,6 +105,24 @@ impl FirecrackerInstance {
             .context("firecracker process is not running")?;
         let raw_pid = i32::try_from(raw_pid).context("firecracker pid does not fit in i32")?;
         Ok(Pid::from_raw(raw_pid))
+    }
+
+    pub(super) fn runtime_probe(&self) -> Option<RuntimeProbe> {
+        let client = self.client.clone();
+        Some(RuntimeProbe::new(self.pid().ok()?, move || {
+            let client = client.clone();
+            async move {
+                let info: firecracker_client::models::InstanceInfo =
+                    client.request::<(), _>(Method::GET, "/", None).await?;
+                use firecracker_client::models::instance_info::State;
+                anyhow::ensure!(
+                    info.state == State::Running,
+                    "unexpected Firecracker instance state {:?}",
+                    info.state
+                );
+                Ok(ProbeOutcome::Healthy)
+            }
+        }))
     }
 
     pub async fn spawn_with_netns(
@@ -763,6 +781,47 @@ mod tests {
     use super::*;
     use std::process::Command as StdCommand;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn liveness_requires_a_running_response_and_bounds_hung_requests() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempdir()?;
+        let mut instance = FirecrackerInstance::new(tmp.path().to_owned());
+        instance.process = Some(Command::new("sleep").arg("60").spawn()?);
+        let listener = tokio::net::UnixListener::bind(&instance.socket_path)?;
+        let probe = instance.runtime_probe().unwrap();
+        let server = tokio::spawn(async move {
+            for state in ["Running", "Paused", "Not started", "hang"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(buf[..n].starts_with(b"GET / HTTP/1.1"));
+                if state == "hang" {
+                    let _ = stream.read(&mut buf).await;
+                    return;
+                }
+                let body = serde_json::json!({
+                    "app_name": "Firecracker", "vmm_version": "1.15.1", "state": state, "id": "vm"
+                })
+                .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        assert_eq!(probe.check().await?, ProbeOutcome::Healthy);
+        assert!(probe.check().await.is_err()); // Paused
+        assert!(probe.check().await.is_err());
+        let err = time::timeout(Duration::from_secs(3), probe.check())
+            .await?
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        instance.stop(Duration::from_secs(1)).await;
+        time::timeout(Duration::from_secs(2), server).await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn wait_for_ready_times_out_when_socket_never_appears() {

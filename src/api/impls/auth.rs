@@ -191,15 +191,15 @@ pub(in crate::api) async fn authorize_control_plane(
     }
 
     if let Some(id) = sandbox_id {
-        let metadata = api
-            .orchestrator()
-            .get_sandbox(&id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         // Another team's sandbox is indistinguishable from a missing one,
         // so sandbox IDs cannot be enumerated across teams.
         let team = claims.team.id;
-        if metadata.is_some_and(|found| found.template_builder || found.team_id != team) {
+        let hidden = api
+            .orchestrator()
+            .get_sandbox_with(&id, |m| m.template_builder || m.team_id != team)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if hidden == Some(true) {
             return Err(StatusCode::NOT_FOUND);
         }
     }
@@ -216,16 +216,23 @@ pub(in crate::api) async fn authorize_sandbox(
         sandbox_id,
         target_port,
     } = destination;
-    let metadata = api
+    let (envd, secure, allow_public_traffic) = api
         .orchestrator()
-        .get_sandbox(&sandbox_id)
+        .get_sandbox_with(&sandbox_id, |m| {
+            (!m.template_builder).then(|| {
+                (
+                    target_port == effective_envd_port(m),
+                    m.secure,
+                    m.network_policy.allow_public_traffic,
+                )
+            })
+        })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .filter(|metadata| !metadata.template_builder)
+        .flatten()
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let envd = target_port == effective_envd_port(&metadata);
-    if envd && metadata.secure {
+    if envd && secure {
         let token = single_header(headers, ENVD_ACCESS_TOKEN_HEADER)
             .and_then(|value| value.to_str().ok())
             .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -237,7 +244,7 @@ pub(in crate::api) async fn authorize_sandbox(
         }
     } else {
         if !envd
-            && !metadata.network_policy.allow_public_traffic
+            && !allow_public_traffic
             && !api.has_valid_traffic_access_token(headers, sandbox_id)
         {
             return Err(StatusCode::UNAUTHORIZED);
@@ -285,5 +292,287 @@ impl apis::ApiAuthBasic for ApiImpl {
         // The outer middleware is authoritative. This adapter keeps the
         // E2B-compatible generated router from rejecting its API-key request.
         self.authenticate(headers).await.ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::{
+        body::Body,
+        extract::Request,
+        http::{header, HeaderMap, StatusCode},
+    };
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use super::{AuthError, ADMIN_TOKEN_HEADER, API_KEY_HEADER, TEAM_ID_HEADER};
+    use crate::api::{
+        server,
+        test_support::{build_api, get_status, TEST_API_KEY},
+    };
+
+    /// Asks `/internal/auth` who `key` authenticates as, as the gateway does.
+    async fn gateway_identity(app: &axum::Router, key: &str) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/auth")
+                    .header(API_KEY_HEADER, key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    async fn post_node_status(app: &axum::Router, key: &str) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::post("/nodes/node-a")
+                    .header(header::HOST, "localhost")
+                    .header(API_KEY_HEADER, key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"status":"draining"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn team_keys_act_as_their_team_and_never_reach_admin_routes() {
+        use agentenv_domain::{
+            ApiKeyHash, NewApiKey, TeamBan, TeamId, TeamRef, TeamSlug, TeamUpdate, DEFAULT_TEAM_ID,
+        };
+
+        let api = build_api().await;
+        let meta = api.meta().clone();
+        let team = meta
+            .create_team(TeamSlug::parse("auth-team").unwrap(), "Auth".into())
+            .await
+            .unwrap();
+        let issue = |raw: String| {
+            let meta = meta.clone();
+            async move {
+                meta.create_api_key(NewApiKey {
+                    id: uuid::Uuid::now_v7(),
+                    team_id: team.id,
+                    name: "test".into(),
+                    hash: ApiKeyHash::of(&raw),
+                    mask_prefix: raw[5..7].into(),
+                    mask_suffix: raw[raw.len() - 4..].into(),
+                    value_length: 40,
+                })
+                .await
+                .unwrap();
+                raw
+            }
+        };
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.append(*name, value.parse().unwrap());
+            }
+            headers
+        };
+        let raw = issue(format!("aenv_{}", "c".repeat(40))).await;
+
+        let claims = api
+            .authenticate(&headers(&[(API_KEY_HEADER, raw.as_str())]))
+            .await
+            .unwrap();
+        assert_eq!(claims.team, team.team_ref());
+        assert!(!claims.admin);
+        assert!(claims.key_id.is_some());
+        // X-Team-ID is ignored for keys of teams that are not admin teams.
+        let admin_team = DEFAULT_TEAM_ID.to_string();
+        assert_eq!(
+            api.authenticate(&headers(&[
+                (API_KEY_HEADER, raw.as_str()),
+                (TEAM_ID_HEADER, admin_team.as_str())
+            ]))
+            .await
+            .unwrap()
+            .team,
+            team.team_ref()
+        );
+
+        let admin = api
+            .authenticate(&headers(&[(API_KEY_HEADER, TEST_API_KEY)]))
+            .await
+            .unwrap();
+        assert_eq!(
+            (admin.team, admin.admin, admin.key_id),
+            (TeamRef::default_team(), true, None)
+        );
+        let team_id = team.id.to_string();
+        let acting = api
+            .authenticate(&headers(&[
+                (ADMIN_TOKEN_HEADER, TEST_API_KEY),
+                (TEAM_ID_HEADER, team_id.as_str()),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!((acting.team, acting.admin), (team.team_ref(), true));
+        let unknown_team = TeamId::new(i64::MAX).unwrap().to_string();
+        for pairs in [
+            vec![(ADMIN_TOKEN_HEADER, raw.as_str())],
+            vec![
+                (API_KEY_HEADER, TEST_API_KEY),
+                (TEAM_ID_HEADER, unknown_team.as_str()),
+            ],
+            vec![
+                (API_KEY_HEADER, TEST_API_KEY),
+                (TEAM_ID_HEADER, "not-a-team-id"),
+            ],
+            vec![(API_KEY_HEADER, TEST_API_KEY), (TEAM_ID_HEADER, "0")],
+            vec![(API_KEY_HEADER, "aenv_unknown")],
+        ] {
+            assert_eq!(
+                api.authenticate(&headers(&pairs)).await,
+                Err(AuthError::Unauthorized)
+            );
+        }
+
+        let app = server::new(Arc::clone(&api));
+        assert_eq!(post_node_status(&app, &raw).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            get_status(&app, "/nonexistent/path", &[(API_KEY_HEADER, raw.as_str())]).await,
+            StatusCode::NOT_FOUND
+        );
+        for path in [
+            "/nodes",
+            "/nodes/node-a/sandboxes",
+            "/unstable/admin/teams",
+            "/admin/teams/1/api-keys",
+            "/unstable/admin/teams/1",
+            "/unstable/admin/teams/1/limits",
+        ] {
+            assert_eq!(
+                get_status(&app, path, &[(API_KEY_HEADER, raw.as_str())]).await,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+        assert!(!matches!(
+            get_status(&app, "/nodes", &[(ADMIN_TOKEN_HEADER, TEST_API_KEY)]).await,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ));
+
+        // The gateway learns from a node who a key authenticates as.
+        assert_eq!(
+            gateway_identity(&app, &raw).await,
+            (StatusCode::OK, json!({"teamID": team_id, "admin": false}))
+        );
+        assert_eq!(
+            gateway_identity(&app, TEST_API_KEY).await,
+            (StatusCode::OK, json!({"teamID": admin_team, "admin": true}))
+        );
+        assert_eq!(
+            gateway_identity(&app, "aenv_unknown").await,
+            (StatusCode::UNAUTHORIZED, Value::Null)
+        );
+
+        // A banned team's keys are rejected once their cache entries expire;
+        // a key first seen after the ban is rejected immediately.
+        meta.update_team(
+            team.id,
+            TeamUpdate {
+                ban: Some(TeamBan::Banned { reason: None }),
+                ..TeamUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+        let late = issue(format!("aenv_{}", "d".repeat(40))).await;
+        assert_eq!(
+            api.authenticate(&headers(&[(API_KEY_HEADER, late.as_str())]))
+                .await,
+            Err(AuthError::Banned)
+        );
+        assert_eq!(
+            get_status(
+                &app,
+                "/nonexistent/path",
+                &[(API_KEY_HEADER, late.as_str())]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            gateway_identity(&app, &late).await,
+            (StatusCode::FORBIDDEN, Value::Null)
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_team_keys_have_admin_rights() {
+        use agentenv_domain::{ApiKeyHash, NewApiKey, TeamSlug, TeamUpdate};
+
+        let api = build_api().await;
+        let meta = api.meta().clone();
+        let admins = meta
+            .create_team(TeamSlug::parse("second-admins").unwrap(), "Admins".into())
+            .await
+            .unwrap();
+        let other = meta
+            .create_team(TeamSlug::parse("other-team").unwrap(), "Other".into())
+            .await
+            .unwrap();
+        meta.update_team(
+            admins.id,
+            TeamUpdate {
+                is_admin: Some(true),
+                ..TeamUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+        let raw = format!("aenv_{}", "e".repeat(40));
+        meta.create_api_key(NewApiKey {
+            id: uuid::Uuid::now_v7(),
+            team_id: admins.id,
+            name: "test".into(),
+            hash: ApiKeyHash::of(&raw),
+            mask_prefix: raw[5..7].into(),
+            mask_suffix: raw[raw.len() - 4..].into(),
+            value_length: 40,
+        })
+        .await
+        .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(API_KEY_HEADER, raw.parse().unwrap());
+        let claims = api.authenticate(&headers).await.unwrap();
+        assert_eq!(
+            (claims.team, claims.admin, claims.key_id.is_some()),
+            (admins.team_ref(), true, true)
+        );
+
+        headers.insert(TEAM_ID_HEADER, other.id.to_string().parse().unwrap());
+        let acting = api.authenticate(&headers).await.unwrap();
+        assert_eq!((acting.team, acting.admin), (other.team_ref(), true));
+
+        let app = server::new(Arc::clone(&api));
+        // An admin team's request reaches the handler. This fixture has no node.
+        assert_eq!(post_node_status(&app, &raw).await, StatusCode::NOT_FOUND);
+        assert!(!matches!(
+            get_status(&app, "/nodes", &[(API_KEY_HEADER, raw.as_str())]).await,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ));
+        let admins_id = admins.id.to_string();
+        assert_eq!(
+            gateway_identity(&app, &raw).await,
+            (StatusCode::OK, json!({"teamID": admins_id, "admin": true}))
+        );
     }
 }

@@ -344,7 +344,7 @@ fn bench_metrics_snapshot_resource_scan(c: &mut Criterion) {
             let mut allocated_cpu = 0u32;
             let mut allocated_memory_bytes = 0u64;
             store
-                .list_with_callback(|metadata| {
+                .list_with(|metadata| {
                     let contributes_resources = metadata.state != SandboxState::Paused;
                     if matches!(
                         metadata.state,

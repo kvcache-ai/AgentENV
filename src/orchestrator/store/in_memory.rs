@@ -226,14 +226,16 @@ impl MetadataStore for InMemoryMetadataStore {
         Ok(result)
     }
 
-    async fn get(&self, sandbox_id: &SandboxId) -> Result<Option<SandboxMetadata>> {
-        Ok(self
-            .inner
-            .read()
-            .await
+    async fn get_with<T, F>(&self, sandbox_id: &SandboxId, read: F) -> Result<Option<T>>
+    where
+        T: Send,
+        F: FnOnce(&SandboxMetadata) -> T + Send,
+    {
+        let inner = self.inner.read().await;
+        Ok(inner
             .records
             .get(sandbox_id)
-            .map(|record| record.metadata.clone()))
+            .map(|record| read(&record.metadata)))
     }
 
     async fn remove(&self, sandbox_id: &SandboxId) -> Result<Option<SandboxMetadata>> {
@@ -258,18 +260,7 @@ impl MetadataStore for InMemoryMetadataStore {
         Ok(self.inner.read().await.records.keys().cloned().collect())
     }
 
-    async fn list(&self) -> Result<Vec<SandboxMetadata>> {
-        Ok(self
-            .inner
-            .read()
-            .await
-            .records
-            .values()
-            .map(|record| record.metadata.clone())
-            .collect())
-    }
-
-    async fn list_with_callback<F>(&self, mut callback: F) -> Result<()>
+    async fn list_with<F>(&self, mut callback: F) -> Result<()>
     where
         F: FnMut(&SandboxMetadata) + Send,
     {
@@ -429,6 +420,9 @@ mod tests {
         let removed = store.remove(&sandbox_id).await.unwrap();
         assert!(removed.is_some());
         assert!(store.get(&sandbox_id).await.unwrap().is_none());
+        assert!(store.list().await.unwrap().is_empty());
+        assert_eq!(list[0].id, sandbox_id);
+        assert_eq!(list[0].timeout, metadata.timeout);
     }
 
     #[tokio::test]

@@ -90,12 +90,35 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<MetadataUpdateResult>
     where
         F: FnOnce(&mut SandboxMetadata) + Send;
-    async fn get(&self, sandbox_id: &SandboxId) -> Result<Option<SandboxMetadata>>;
+
+    /// Read selected fields without cloning the full record. Skip the callback for missing IDs.
+    /// Keep the callback short and synchronous. It may run under the store's read lock.
+    async fn get_with<T, F>(&self, sandbox_id: &SandboxId, read: F) -> Result<Option<T>>
+    where
+        T: Send,
+        F: FnOnce(&SandboxMetadata) -> T + Send;
+
+    /// Return an owned snapshot of the full record.
+    async fn get(&self, sandbox_id: &SandboxId) -> Result<Option<SandboxMetadata>> {
+        self.get_with(sandbox_id, SandboxMetadata::clone).await
+    }
+
     async fn remove(&self, sandbox_id: &SandboxId) -> Result<Option<SandboxMetadata>>;
-    async fn list(&self) -> Result<Vec<SandboxMetadata>>;
-    async fn list_with_callback<F>(&self, callback: F) -> Result<()>
+
+    /// Visit each record by reference. Keep the callback short and synchronous
+    /// because it may run under the store's read lock.
+    async fn list_with<F>(&self, callback: F) -> Result<()>
     where
         F: FnMut(&SandboxMetadata) + Send;
+
+    /// Return owned snapshots of all records in traversal order.
+    async fn list(&self) -> Result<Vec<SandboxMetadata>> {
+        let mut records = Vec::new();
+        self.list_with(|metadata| records.push(metadata.clone()))
+            .await?;
+        Ok(records)
+    }
+
     async fn list_filtered(&self, filter: SandboxListFilter) -> Result<Vec<SandboxMetadata>>;
     async fn list_expired(&self, now: SystemTime) -> Result<Vec<SandboxMetadata>>;
     async fn list_ids(&self) -> Result<Vec<SandboxId>>;

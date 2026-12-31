@@ -7,7 +7,7 @@ use axum::{
     Router,
 };
 
-use super::{proxy, ApiImpl};
+use super::{routing, ApiImpl};
 use crate::prometheus;
 use agentenv_http_server::apis;
 
@@ -42,7 +42,7 @@ where
         .fallback(route_not_found)
         .layer(middleware::from_fn_with_state(
             api_impl,
-            proxy::route_request::<I>,
+            routing::route_request::<I>,
         ))
         .layer(middleware::from_fn(prometheus::http_metrics_middleware))
 }

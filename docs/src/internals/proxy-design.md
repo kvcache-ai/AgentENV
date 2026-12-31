@@ -21,7 +21,8 @@ Current entrypoints:
 
 Implementation references:
 
-- `src/api/proxy.rs`
+- `src/api/routing.rs` selects the control plane, local probes or a sandbox before authentication.
+- `src/api/proxy.rs` authorizes and forwards sandbox requests.
 - `src/orchestrator/service.rs`
 - `src/orchestrator/proxy.rs`
 
@@ -314,7 +315,8 @@ The host-based route works as well: point the CONNECT authority at
 
 Relevant test coverage exists in:
 
-- `src/api/proxy.rs` unit tests (HTTP, SSE, large body, websocket, CONNECT tunnel, headers, path preservation, error mapping)
+- `src/api/routing.rs` tests for route selection and authentication boundaries
+- `src/api/proxy/tests.rs` unit tests (HTTP, SSE, large body, websocket, CONNECT tunnel, headers, path preservation, error mapping)
 - `src/orchestrator/service.rs` unit tests (route publication/removal behavior and stale-handle guard)
 - Integration lifecycle tests in `tests/integration/orchestrator.rs`
 - E2E proxy suite in `scripts/tests/e2e/suites/06_proxy.sh` (header compatibility and paused auto-resume behavior)

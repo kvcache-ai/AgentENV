@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -7,8 +7,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::SandboxState;
-use crate::sandbox::CustomExtensionParams;
-use crate::sandbox::{PausedSandboxState, SandboxBackendKind, SandboxNetworkPolicy};
+use crate::sandbox::{
+    CustomExtensionParams, PausedSandboxState, SandboxBackendKind, SandboxLogEntry,
+    SandboxNetworkPolicy,
+};
 use crate::snapshot::{CommandContext, SnapshotRuntimeVersions, StartupCommand};
 use crate::types::{GuestOs, ImageConfigs, SandboxId, SandboxResources, TeamId, DEFAULT_TEAM_ID};
 use crate::virtualization::VirtualizationMode;
@@ -54,6 +56,12 @@ pub struct SandboxMetadata {
     pub timeout: Option<Duration>,
     pub timeout_action: SandboxTimeoutAction,
     pub expires_at: Option<SystemTime>,
+    /// Recent node events for this sandbox, never persisted.
+    #[serde(skip)]
+    pub runtime_events: VecDeque<SandboxLogEntry>,
+    /// Isolation timeout while unhealthy, or the retention deadline after cleanup.
+    #[serde(skip)]
+    pub fault_deadline: Option<SystemTime>,
     /// How long the sandbox may stay paused before it is deleted. Applies from
     /// the next pause when set on a running sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,6 +112,8 @@ impl Default for SandboxMetadata {
             timeout: None,
             timeout_action: SandboxTimeoutAction::Pause,
             expires_at: None,
+            runtime_events: VecDeque::new(),
+            fault_deadline: None,
             paused_retention: None,
             paused_retention_deadline: None,
             auto_resume: false,
@@ -171,19 +181,20 @@ impl SandboxMetadata {
             .and_then(|retention| now.checked_add(retention));
     }
 
-    /// When the auto-evict task acts on the sandbox: the timeout deadline
-    /// while it is not paused; while it is paused, the earlier of its paused
-    /// retention deadline and, when its timeout action is delete, its timeout
-    /// deadline.
+    /// Paused and isolated sandboxes defer automatic pause, but an explicit
+    /// delete TTL still applies alongside the state's own deletion deadline.
     pub fn eviction_deadline(&self) -> Option<SystemTime> {
-        if self.state != SandboxState::Paused {
-            return self.expires_at;
-        }
+        let state_deadline = match self.state {
+            SandboxState::Unhealthy => self.fault_deadline,
+            SandboxState::Paused => self.paused_retention_deadline,
+            SandboxState::Failed => return self.fault_deadline.or(self.expires_at),
+            _ => return self.expires_at,
+        };
         let timeout_deadline = match self.timeout_action {
             SandboxTimeoutAction::Delete => self.expires_at,
             SandboxTimeoutAction::Pause => None,
         };
-        match (timeout_deadline, self.paused_retention_deadline) {
+        match (timeout_deadline, state_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -192,6 +203,14 @@ impl SandboxMetadata {
     pub fn is_expired(&self, now: SystemTime) -> bool {
         self.eviction_deadline()
             .is_some_and(|deadline| deadline <= now)
+    }
+
+    pub(crate) fn record_runtime_event(&mut self, entry: SandboxLogEntry) {
+        const MAX_RUNTIME_EVENTS: usize = 64;
+        if self.runtime_events.len() == MAX_RUNTIME_EVENTS {
+            self.runtime_events.pop_front();
+        }
+        self.runtime_events.push_back(entry);
     }
 }
 
@@ -216,6 +235,27 @@ mod tests {
         metadata.set_timeout(None);
         assert_eq!(metadata.timeout, None);
         assert_eq!(metadata.expires_at, None);
+    }
+
+    #[test]
+    fn unhealthy_timeout_and_delete_ttl_use_the_earlier_deadline() {
+        let early = UNIX_EPOCH + Duration::from_secs(10);
+        let late = UNIX_EPOCH + Duration::from_secs(30);
+        let mut m = SandboxMetadata {
+            state: SandboxState::Unhealthy,
+            timeout_action: SandboxTimeoutAction::Pause,
+            expires_at: Some(early),
+            fault_deadline: Some(late),
+            ..Default::default()
+        };
+        assert_eq!(m.eviction_deadline(), Some(late));
+        m.timeout_action = SandboxTimeoutAction::Delete;
+        assert_eq!(m.eviction_deadline(), Some(early));
+        m.fault_deadline = Some(early);
+        m.expires_at = Some(late);
+        assert_eq!(m.eviction_deadline(), Some(early));
+        m.state = SandboxState::Running;
+        assert_eq!(m.eviction_deadline(), Some(late));
     }
 
     #[test]
@@ -290,5 +330,27 @@ mod tests {
         metadata.update_timeout(NewTimeout::None);
         assert_eq!(metadata.timeout, None);
         assert_eq!(metadata.expires_at, None);
+    }
+
+    #[test]
+    fn runtime_events_keep_the_latest_64_without_changing_prior_readers() {
+        let mut metadata = SandboxMetadata::default();
+        let event = |index: usize| SandboxLogEntry {
+            timestamp: chrono::Utc::now(),
+            level: crate::logging::LogLevel::Info,
+            message: index.to_string(),
+            fields: Default::default(),
+        };
+        for index in 0..64 {
+            metadata.record_runtime_event(event(index));
+        }
+        let previous = metadata.clone();
+        metadata.record_runtime_event(event(64));
+
+        let entries = metadata.runtime_events;
+        assert_eq!(entries.len(), 64);
+        assert_eq!(entries.front().unwrap().message, "1");
+        assert_eq!(entries.back().unwrap().message, "64");
+        assert_eq!(previous.runtime_events.front().unwrap().message, "0");
     }
 }

@@ -3035,11 +3035,19 @@ where
 
 #[tracing::instrument(skip_all)]
 fn sandboxes_sandbox_id_get_validation(
+    header_params: models::SandboxesSandboxIdGetHeaderParams,
     path_params: models::SandboxesSandboxIdGetPathParams,
-) -> std::result::Result<(models::SandboxesSandboxIdGetPathParams,), ValidationErrors> {
+) -> std::result::Result<
+    (
+        models::SandboxesSandboxIdGetHeaderParams,
+        models::SandboxesSandboxIdGetPathParams,
+    ),
+    ValidationErrors,
+> {
+    header_params.validate()?;
     path_params.validate()?;
 
-    Ok((path_params,))
+    Ok((header_params, path_params))
 }
 /// SandboxesSandboxIdGet - GET /sandboxes/{sandboxID}
 #[tracing::instrument(skip_all)]
@@ -3074,13 +3082,42 @@ where
         return response_with_status_code_only(StatusCode::UNAUTHORIZED);
     };
 
-    #[allow(clippy::redundant_closure)]
-    let validation =
-        tokio::task::spawn_blocking(move || sandboxes_sandbox_id_get_validation(path_params))
-            .await
-            .unwrap();
+    // Header parameters
+    let header_params = {
+        let header_x_agent_env_extended_states =
+            headers.get(HeaderName::from_static("x-agentenv-extended-states"));
 
-    let Ok((path_params,)) = validation else {
+        let header_x_agent_env_extended_states = match header_x_agent_env_extended_states {
+            Some(v) => match header::IntoHeaderValue::<bool>::try_from((*v).clone()) {
+                Ok(result) => Some(result.0),
+                Err(err) => {
+                    return Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Body::from(format!(
+                            "Invalid header X-AgentENV-Extended-States - {err}"
+                        )))
+                        .map_err(|e| {
+                            error!(error = ?e);
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        });
+                }
+            },
+            None => None,
+        };
+
+        models::SandboxesSandboxIdGetHeaderParams {
+            x_agent_env_extended_states: header_x_agent_env_extended_states,
+        }
+    };
+
+    #[allow(clippy::redundant_closure)]
+    let validation = tokio::task::spawn_blocking(move || {
+        sandboxes_sandbox_id_get_validation(header_params, path_params)
+    })
+    .await
+    .unwrap();
+
+    let Ok((header_params, path_params)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -3089,7 +3126,14 @@ where
 
     let result = api_impl
         .as_ref()
-        .sandboxes_sandbox_id_get(&method, &host, &cookies, &claims, &path_params)
+        .sandboxes_sandbox_id_get(
+            &method,
+            &host,
+            &cookies,
+            &claims,
+            &header_params,
+            &path_params,
+        )
         .await;
 
     let mut response = Response::builder();
@@ -3097,8 +3141,30 @@ where
     let resp = match result {
                                             Ok(rsp) => match rsp {
                                                 apis::sandboxes::SandboxesSandboxIdGetResponse::Status200_SuccessfullyReturnedTheSandbox
-                                                    (body)
+                                                    {
+                                                        body,
+                                                        x_agent_env_sandbox_state
+                                                    }
                                                 => {
+                                                    if let Some(x_agent_env_sandbox_state) = x_agent_env_sandbox_state {
+                                                    let x_agent_env_sandbox_state = match header::IntoHeaderValue(x_agent_env_sandbox_state).try_into() {
+                                                        Ok(val) => val,
+                                                        Err(e) => {
+                                                            return Response::builder()
+                                                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                                                    .body(Body::from(format!("An internal server error occurred handling x_agent_env_sandbox_state header - {e}"))).map_err(|e| { error!(error = ?e); StatusCode::INTERNAL_SERVER_ERROR });
+                                                        }
+                                                    };
+
+
+                                                    {
+                                                      let mut response_headers = response.headers_mut().unwrap();
+                                                      response_headers.insert(
+                                                          HeaderName::from_static("x-agentenv-sandbox-state"),
+                                                          x_agent_env_sandbox_state
+                                                      );
+                                                    }
+                                                    }
                                                   let mut response = response.status(200);
                                                   {
                                                     let mut response_headers = response.headers_mut().unwrap();
@@ -3115,8 +3181,30 @@ where
                                                   response.body(Body::from(body_content))
                                                 },
                                                 apis::sandboxes::SandboxesSandboxIdGetResponse::Status404_NotFound
-                                                    (body)
+                                                    {
+                                                        body,
+                                                        x_agent_env_sandbox_state
+                                                    }
                                                 => {
+                                                    if let Some(x_agent_env_sandbox_state) = x_agent_env_sandbox_state {
+                                                    let x_agent_env_sandbox_state = match header::IntoHeaderValue(x_agent_env_sandbox_state).try_into() {
+                                                        Ok(val) => val,
+                                                        Err(e) => {
+                                                            return Response::builder()
+                                                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                                                    .body(Body::from(format!("An internal server error occurred handling x_agent_env_sandbox_state header - {e}"))).map_err(|e| { error!(error = ?e); StatusCode::INTERNAL_SERVER_ERROR });
+                                                        }
+                                                    };
+
+
+                                                    {
+                                                      let mut response_headers = response.headers_mut().unwrap();
+                                                      response_headers.insert(
+                                                          HeaderName::from_static("x-agentenv-sandbox-state"),
+                                                          x_agent_env_sandbox_state
+                                                      );
+                                                    }
+                                                    }
                                                   let mut response = response.status(404);
                                                   {
                                                     let mut response_headers = response.headers_mut().unwrap();
@@ -4620,11 +4708,19 @@ where
 
 #[tracing::instrument(skip_all)]
 fn v2_sandboxes_get_validation(
+    header_params: models::V2SandboxesGetHeaderParams,
     query_params: models::V2SandboxesGetQueryParams,
-) -> std::result::Result<(models::V2SandboxesGetQueryParams,), ValidationErrors> {
+) -> std::result::Result<
+    (
+        models::V2SandboxesGetHeaderParams,
+        models::V2SandboxesGetQueryParams,
+    ),
+    ValidationErrors,
+> {
+    header_params.validate()?;
     query_params.validate()?;
 
-    Ok((query_params,))
+    Ok((header_params, query_params))
 }
 /// V2SandboxesGet - GET /v2/sandboxes
 #[tracing::instrument(skip_all)]
@@ -4659,12 +4755,42 @@ where
         return response_with_status_code_only(StatusCode::UNAUTHORIZED);
     };
 
-    #[allow(clippy::redundant_closure)]
-    let validation = tokio::task::spawn_blocking(move || v2_sandboxes_get_validation(query_params))
-        .await
-        .unwrap();
+    // Header parameters
+    let header_params = {
+        let header_x_agent_env_extended_states =
+            headers.get(HeaderName::from_static("x-agentenv-extended-states"));
 
-    let Ok((query_params,)) = validation else {
+        let header_x_agent_env_extended_states = match header_x_agent_env_extended_states {
+            Some(v) => match header::IntoHeaderValue::<bool>::try_from((*v).clone()) {
+                Ok(result) => Some(result.0),
+                Err(err) => {
+                    return Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Body::from(format!(
+                            "Invalid header X-AgentENV-Extended-States - {err}"
+                        )))
+                        .map_err(|e| {
+                            error!(error = ?e);
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        });
+                }
+            },
+            None => None,
+        };
+
+        models::V2SandboxesGetHeaderParams {
+            x_agent_env_extended_states: header_x_agent_env_extended_states,
+        }
+    };
+
+    #[allow(clippy::redundant_closure)]
+    let validation = tokio::task::spawn_blocking(move || {
+        v2_sandboxes_get_validation(header_params, query_params)
+    })
+    .await
+    .unwrap();
+
+    let Ok((header_params, query_params)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -4673,7 +4799,14 @@ where
 
     let result = api_impl
         .as_ref()
-        .v2_sandboxes_get(&method, &host, &cookies, &claims, &query_params)
+        .v2_sandboxes_get(
+            &method,
+            &host,
+            &cookies,
+            &claims,
+            &header_params,
+            &query_params,
+        )
         .await;
 
     let mut response = Response::builder();

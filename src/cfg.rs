@@ -878,6 +878,12 @@ pub struct OrchestratorConfig {
     pub default_sandbox_timeout_secs: u64,
     #[config(default = 300u64)]
     pub auto_resume_min_sandbox_timeout_secs: u64,
+    /// Period between read-only VMM probes. Zero is clamped to one second.
+    #[config(default = 30u64)]
+    pub liveness_interval_secs: u64,
+    /// Delete a continuously isolated sandbox after this many seconds. Zero disables it.
+    #[config(default = 0u64)]
+    pub unhealthy_timeout_secs: u64,
     #[config(
         default = "$AENV_HOME/sandboxes",
         env = "AENV_PERSISTED_SANDBOX_STORE_PATH",

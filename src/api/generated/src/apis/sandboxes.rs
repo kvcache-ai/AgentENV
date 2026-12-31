@@ -173,9 +173,15 @@ pub enum SandboxesSandboxIdForkPostResponse {
 #[allow(clippy::large_enum_variant)]
 pub enum SandboxesSandboxIdGetResponse {
     /// Successfully returned the sandbox
-    Status200_SuccessfullyReturnedTheSandbox(models::SandboxDetail),
+    Status200_SuccessfullyReturnedTheSandbox {
+        body: models::SandboxDetail,
+        x_agent_env_sandbox_state: Option<String>,
+    },
     /// Not found
-    Status404_NotFound(models::Error),
+    Status404_NotFound {
+        body: models::Error,
+        x_agent_env_sandbox_state: Option<String>,
+    },
     /// Authentication error
     Status401_AuthenticationError(models::Error),
     /// Server error
@@ -519,6 +525,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         host: &Host,
         cookies: &CookieJar,
         claims: &Self::Claims,
+        header_params: &models::SandboxesSandboxIdGetHeaderParams,
         path_params: &models::SandboxesSandboxIdGetPathParams,
     ) -> Result<SandboxesSandboxIdGetResponse, E>;
 
@@ -643,6 +650,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         host: &Host,
         cookies: &CookieJar,
         claims: &Self::Claims,
+        header_params: &models::V2SandboxesGetHeaderParams,
         query_params: &models::V2SandboxesGetQueryParams,
     ) -> Result<V2SandboxesGetResponse, E>;
 

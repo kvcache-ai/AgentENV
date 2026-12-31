@@ -20,6 +20,7 @@ use tracing::debug;
 use super::args::QMP_SOCKET_FILE_NAME;
 use super::qmp::{self, QmpUnavailable};
 use crate::sandbox::memory_snapshot::DirtyMemoryRanges;
+use crate::sandbox::ProbeOutcome;
 
 const STDOUT_LOG_FILE_NAME: &str = "qemu-stdout.log";
 const STDERR_LOG_FILE_NAME: &str = "qemu-stderr.log";
@@ -41,6 +42,7 @@ pub(super) struct QemuInstance {
     /// output is without a log level, so a noisy guest cannot fill the disk.
     capture_console: bool,
     process: Option<Child>,
+    qmp_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl QemuInstance {
@@ -51,6 +53,7 @@ impl QemuInstance {
             log_dir: log_dir.to_owned(),
             capture_console,
             process: None,
+            qmp_gate: Default::default(),
         }
     }
 
@@ -195,7 +198,34 @@ impl QemuInstance {
         }
     }
 
+    pub(super) fn runtime_probe(&self) -> Option<crate::sandbox::RuntimeProbe> {
+        let socket = self.socket_path.clone();
+        let gate = self.qmp_gate.clone();
+        Some(crate::sandbox::RuntimeProbe::new(
+            self.pid().ok()?,
+            move || {
+                let socket = socket.clone();
+                let gate = gate.clone();
+                async move {
+                    // A busy local QMP session says nothing about the VM's health.
+                    let Ok(_guard) = gate.try_lock() else {
+                        return Ok(ProbeOutcome::Skipped);
+                    };
+                    let status = qmp::execute(&socket, "query-status", None).await?;
+                    ensure!(
+                        status["running"] == true,
+                        "unexpected QEMU run state {}",
+                        status["status"].as_str().unwrap_or("unknown")
+                    );
+                    Ok(ProbeOutcome::Healthy)
+                }
+            },
+        ))
+    }
+
     pub(super) async fn qmp(&self, command: &str) -> Result<Value> {
+        // QMP accepts a single session. Serialize an in-flight probe with stop/cont.
+        let _guard = self.qmp_gate.lock().await;
         qmp::execute(&self.socket_path, command, None).await
     }
 
@@ -544,6 +574,65 @@ mod tests {
             }
         });
         requests
+    }
+
+    #[tokio::test]
+    async fn liveness_queries_qmp_and_requires_a_running_vm() {
+        for (status, expected) in [
+            (
+                json!({"running": true, "status": "running"}),
+                Some(ProbeOutcome::Healthy),
+            ),
+            (json!({"running": false, "status": "paused"}), None),
+            (json!({"running": false, "status": "io-error"}), None),
+            (json!({}), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let instance = sleeping_instance(dir.path());
+            let requests = serve_qmp(&instance, move |_| status.clone());
+            let probe = instance.runtime_probe().unwrap();
+            assert_eq!(probe.pid, instance.pid().unwrap());
+            assert_eq!(probe.check().await.ok(), expected);
+            assert_eq!(
+                requests.lock().unwrap().as_slice(),
+                &[json!({
+                    "execute": "query-status", "arguments": null
+                })]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn liveness_skips_a_busy_qmp_gate_and_retries_after_release() {
+        use futures::FutureExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let instance = sleeping_instance(dir.path());
+        let probe = instance.runtime_probe().unwrap();
+        let requests = serve_qmp(&instance, |_| json!({"running": true}));
+
+        let guard = instance.qmp_gate.lock().await;
+        assert!(matches!(
+            probe.check().now_or_never(),
+            Some(Ok(ProbeOutcome::Skipped))
+        ));
+        assert!(requests.lock().unwrap().is_empty());
+        drop(guard);
+
+        assert_eq!(probe.check().await.unwrap(), ProbeOutcome::Healthy);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn liveness_bounds_a_stalled_qmp_greeting() {
+        let dir = tempfile::tempdir().unwrap();
+        let instance = sleeping_instance(dir.path());
+        let _listener = tokio::net::UnixListener::bind(&instance.socket_path).unwrap();
+        let probe = instance.runtime_probe().unwrap();
+        let started = tokio::time::Instant::now();
+        let error = probe.check().await.unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

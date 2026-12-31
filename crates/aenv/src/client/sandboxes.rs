@@ -99,7 +99,17 @@ pub struct RefreshSandbox {
 pub struct SandboxDetail {
     pub state: String,
     #[serde(default, rename = "envdAccessToken")]
-    pub envd_access_token: Option<String>,
+    envd_access_token: Option<String>,
+}
+
+impl SandboxDetail {
+    pub fn guest_token(&self) -> Result<Option<&str>> {
+        match self.state.as_str() {
+            "failed" => bail!("Sandbox failed. Check the sandbox logs for the exit reason."),
+            "unhealthy" => bail!("Sandbox is unhealthy. Retry after it recovers."),
+            _ => Ok(self.envd_access_token.as_deref()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -172,7 +182,11 @@ impl Client {
     }
 
     pub fn list_sandboxes(&self) -> Result<Vec<ListedSandbox>> {
-        let resp = handle_status(self.get("/v2/sandboxes").call())?;
+        let resp = handle_status(
+            self.get("/v2/sandboxes")
+                .set("X-AgentENV-Extended-States", "true")
+                .call(),
+        )?;
         Ok(resp.into_json()?)
     }
 
@@ -193,6 +207,7 @@ impl Client {
     ) -> Result<Option<String>> {
         let resp = match self
             .get(&format!("/sandboxes/{}", id))
+            .set("X-AgentENV-Extended-States", "true")
             .timeout(timeout)
             .call()
         {
@@ -205,7 +220,11 @@ impl Client {
     }
 
     pub fn get_sandbox(&self, id: &str) -> Result<SandboxDetail> {
-        let resp = handle_status(self.get(&format!("/sandboxes/{id}")).call())?;
+        let resp = handle_status(
+            self.get(&format!("/sandboxes/{id}"))
+                .set("X-AgentENV-Extended-States", "true")
+                .call(),
+        )?;
         Ok(resp.into_json()?)
     }
 
@@ -280,6 +299,22 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::{AttachedDrive, AttachedDriveSource, NewColdSandbox, NewSandboxV2, RefreshSandbox};
+
+    #[test]
+    fn guest_token_rejects_faults_but_allows_auto_resume() {
+        for state in ["running", "paused", "unhealthy", "failed"] {
+            let detail = super::SandboxDetail {
+                state: state.into(),
+                envd_access_token: (state == "running").then(|| "token".into()),
+            };
+            let token = detail.guest_token();
+            match state {
+                "running" => assert_eq!(token.unwrap(), Some("token")),
+                "paused" => assert_eq!(token.unwrap(), None),
+                _ => assert!(token.unwrap_err().to_string().contains(state)),
+            }
+        }
+    }
 
     #[test]
     fn new_sandbox_serializes_template_start() {

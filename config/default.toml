@@ -271,6 +271,10 @@ auto_evict_interval_ms = 1000
 default_sandbox_timeout_secs = 15
 # Minimum auto-resumed lifetime in seconds (300 = 5 minutes).
 auto_resume_min_sandbox_timeout_secs = 300
+# VMM health probe interval (minimum 1).
+liveness_interval_secs = 30
+# Delete after this many consecutive seconds in the unhealthy state. Zero disables this limit.
+unhealthy_timeout_secs = 0
 # Durable paused-sandbox metadata restored after a server restart.
 # One state directory per sandbox, beside records.db.
 # persisted_sandbox_store_path = "$AENV_HOME/sandboxes"

@@ -301,7 +301,7 @@ fn format_envd_response_error(status: reqwest::StatusCode, content: &str) -> any
 impl Client {
     pub fn files(&self, sandbox_id: &str) -> Result<EnvdFilesClient> {
         let sandbox = self.get_sandbox(sandbox_id)?;
-        EnvdFilesClient::new(&self.base, sandbox_id, sandbox.envd_access_token.as_deref())
+        EnvdFilesClient::new(&self.base, sandbox_id, sandbox.guest_token()?)
     }
 }
 

@@ -80,6 +80,17 @@ pub enum SandboxState {
     Pausing,
     Paused,
     Killing,
+    Unhealthy,
+    /// Exited, with runtime cleanup still outstanding.
+    Failing,
+    /// Only an in-memory diagnostic record remains.
+    Failed,
+}
+
+impl SandboxState {
+    pub fn is_faulted(self) -> bool {
+        matches!(self, Self::Unhealthy | Self::Failing | Self::Failed)
+    }
 }
 
 impl Display for SandboxState {
@@ -88,6 +99,8 @@ impl Display for SandboxState {
             SandboxState::Creating => "creating",
             SandboxState::Resuming => "resuming",
             SandboxState::Running => "running",
+            SandboxState::Unhealthy => "unhealthy",
+            SandboxState::Failing | SandboxState::Failed => "failed",
             SandboxState::Snapshotting => "snapshotting",
             SandboxState::Forking => "forking",
             SandboxState::Pausing => "pausing",

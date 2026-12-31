@@ -31,6 +31,13 @@ components:
       name: X-Team-ID
 
   parameters:
+    extendedStates:
+      name: X-AgentENV-Extended-States
+      in: header
+      required: false
+      description: Return unhealthy and failed states in the response when true.
+      schema:
+        type: boolean
     templateID:
       name: templateID
       in: path
@@ -110,6 +117,10 @@ components:
         type: string
 
   headers:
+    SandboxFaultState:
+      description: Fault state of a sandbox owned by the caller. Absent for missing or inaccessible sandboxes.
+      schema:
+        type: string
     XNextToken:
       description: Cursor to fetch the next page of results, if more exist
       schema:
@@ -197,7 +208,16 @@ components:
 
     SandboxState:
       type: string
-      description: State of the sandbox
+      description: Sandbox state. Only clients requesting extended states receive unhealthy or failed.
+      enum:
+        - running
+        - paused
+        - unhealthy
+        - failed
+
+    SandboxStateFilter:
+      type: string
+      description: States accepted by the sandbox list filter.
       enum:
         - running
         - paused
@@ -2547,7 +2567,9 @@ paths:
     get:
       summary: List sandboxes (v2)
       x-api-group: list
-      description: List all sandboxes
+      description: >-
+        List all sandboxes. By default, unhealthy sandboxes appear as paused and failed sandboxes are hidden.
+        With extended states enabled, omit the state filter to include both fault states.
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -2556,6 +2578,7 @@ paths:
         - AdminApiKeyAuth: []
           AdminTeamAuth: []
       parameters:
+        - $ref: "#/components/parameters/extendedStates"
         - name: metadata
           in: query
           description: Metadata query used to filter the sandboxes (e.g. "user=abc&app=prod"). Each key and values must be URL encoded.
@@ -2569,7 +2592,7 @@ paths:
           schema:
             type: array
             items:
-              $ref: "#/components/schemas/SandboxState"
+              $ref: "#/components/schemas/SandboxStateFilter"
           style: form
           explode: false
         - name: order
@@ -2710,7 +2733,9 @@ paths:
   /sandboxes/{sandboxID}:
     get:
       summary: Sandbox
-      description: Get a sandbox by id
+      description: >-
+        Get a sandbox by id. By default, an unhealthy sandbox returns 200 with state paused and a failed sandbox returns 404.
+        With extended states enabled, both return 200 with their actual state.
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -2720,15 +2745,26 @@ paths:
           AdminTeamAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
+        - $ref: "#/components/parameters/extendedStates"
       responses:
         "200":
           description: Successfully returned the sandbox
+          headers:
+            X-AgentENV-Sandbox-State:
+              $ref: "#/components/headers/SandboxFaultState"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SandboxDetail"
         "404":
-          $ref: "#/components/responses/404"
+          description: Not found
+          headers:
+            X-AgentENV-Sandbox-State:
+              $ref: "#/components/headers/SandboxFaultState"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/401"
         "500":
