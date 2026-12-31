@@ -482,6 +482,36 @@ clear_dirty_pages = true
 # (0.0, 1.0] overlaps with the previous cleared capture.
 # clear_dirty_pages_max_overlap_ratio = 0.75
 
+[memory_snapshot.startup_precow]
+# Learn guest startup write pages via Firecracker dirty-memory ranges and pre-COW
+# frequent write pages before resuming vCPUs. Best-effort optimization: unsupported
+# Firecracker binaries or failed pre-fault calls fall back to normal resume.
+# Requires track_dirty_pages = true for KVM dirty-log learning.
+enabled = false
+# Early resumes used to build a snapshot's pre-COW range set (1-32). Each sampled
+# instance reads dirty ranges inline after readiness (attempt-bounded per snapshot).
+profile_windows = 2
+# Minimum number of those windows a page must be dirtied in to be pre-COWed (1-profile_windows).
+min_window_hits = 2
+# Maximum pre-COW pages per snapshot (64-65536), i.e. the output page budget.
+max_pages = 1024
+# Maximum contiguous pre-COW ranges per snapshot (1-max_pages). Excess ranges keep
+# the highest cumulative page-hit value.
+max_ranges = 256
+# Per-window dirty-page budget for learning (64-1048576). Larger windows are not
+# expanded and still consume one attempt from max_attempts.
+max_window_pages = 8192
+# Maximum sampling attempts per snapshot before learning stops for it (profile_windows-128).
+max_attempts = 8
+# Timeout in milliseconds for inline dirty-range sampling (1-10000).
+learn_timeout_ms = 200
+# Timeout in milliseconds for one pre-fault HTTP request from the host (1-10000).
+# Does not interrupt an already-running madvise inside Firecracker.
+apply_timeout_ms = 100
+# Maximum concurrent pre-fault requests per node (1-64). When full, additional
+# concurrent resumes skip pre-COW and continue normal resume.
+max_concurrent_applies = 4
+
 [memory_snapshot.background_download]
 # Download missing blocks from remote memory layers; never start before envd
 # becomes ready.

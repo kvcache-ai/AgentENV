@@ -10,6 +10,7 @@ mod connector;
 mod factory;
 mod instance;
 mod pool;
+mod precow;
 mod sandbox;
 mod socket;
 
