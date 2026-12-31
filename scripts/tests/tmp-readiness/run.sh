@@ -83,13 +83,22 @@ probe() {
     failures=$((failures + 1))
     return
   fi
-  # The second command reads the marker in a separate guest process.
+  # Check the fixture independently of probe.sh, which selects its own
+  # assertions from the image. Keep the first write free of extra RPCs.
   # shellcheck disable=SC2016
   if ! timeout -k 5 90 aenv exec "$sandbox" -- sh /opt/tmp-readiness/probe.sh "$sandbox" "$mode" ||
      ! last_poll=$(timeout -k 5 15 aenv exec "$sandbox" -- sh -ec '
          test "$(cat "/tmp/test-$1")" = "$1"
-         if test "$2" = gated; then cat /run/tmp-test-last-poll; fi
-       ' sh "$sandbox" "$kind"); then
+         actual=$(cat /etc/tmp-readiness-case)
+         if test "$actual" != "$2"; then
+           echo "Expected fixture $2, got $actual" >&2
+           exit 1
+         fi
+         if test "$2" = gated; then
+           if test "$3" != armed; then test ! -e /run/tmp-test-verified; fi
+           cat /run/tmp-test-last-poll
+         fi
+       ' sh "$sandbox" "$kind" "$mode"); then
     echo "FAIL: $*" >&2
     failures=$((failures + 1))
   elif [[ $kind == gated ]]; then
