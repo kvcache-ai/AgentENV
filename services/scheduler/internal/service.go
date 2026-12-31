@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	schedulerv1 "agentenv/services/api/proto"
@@ -32,7 +33,21 @@ type Service struct {
 	affinityStrict          bool
 	leadership              leadershipView
 	// for test cases, inject for time-related function checking on `inRecoveryWindow`
-	now func() time.Time
+	now                func() time.Time
+	nodeReconcileLocks [64]sync.Mutex
+}
+
+// Serializes observation changes and binding reconciliation per node so an
+// older heartbeat cannot finish reconciling after a newer one or an unregister.
+func (s *Service) lockNodeReconcile(nodeID string) func() {
+	hash := uint32(2166136261)
+	for i := 0; i < len(nodeID); i++ {
+		hash ^= uint32(nodeID[i])
+		hash *= 16777619
+	}
+	mu := &s.nodeReconcileLocks[hash%uint32(len(s.nodeReconcileLocks))]
+	mu.Lock()
+	return mu.Unlock
 }
 
 func NewService(logger *zap.Logger, nodes NodeRegistry, strategy Strategy, store BindingStore, opts ...ServiceOption) *Service {
@@ -355,6 +370,11 @@ func ingestNodeError(logger *zap.Logger, nodeID string, err error) error {
 // floored TTL until the node's next heartbeat reconciles (#341 review,
 // yingdi-shan).
 func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt time.Time, now time.Time) (*schedulerv1.HeartbeatResponse, error) {
+	heartbeat := fetchedAt.IsZero()
+	if heartbeat {
+		unlock := s.lockNodeReconcile(strings.TrimSpace(req.GetNodeId()))
+		defer unlock()
+	}
 	capturedAt := fetchedAt
 	if capturedAt.IsZero() {
 		// Heartbeat: the request is the capture, so it is always fresh.
@@ -367,15 +387,14 @@ func (s *Service) ingestNodeReport(req *schedulerv1.HeartbeatRequest, fetchedAt 
 	// one-shot CPU intersection; a pull's response is discarded, so it must
 	// not (#341 review, yingdi-shan). Only a real heartbeat may ask the
 	// node for its host CPU configuration.
-	isHeartbeat := fetchedAt.IsZero()
-	node, cpuConfigJSON, requestCPUConfig, applied, err := s.nodes.Ingest(req, capturedAt, now, isHeartbeat, isHeartbeat)
+	node, cpuConfigJSON, requestCPUConfig, applied, err := s.nodes.Ingest(req, capturedAt, now, heartbeat, heartbeat)
 	if err != nil {
 		return nil, ingestNodeError(s.logger, req.GetNodeId(), err)
 	}
 	if !applied {
 		return &schedulerv1.HeartbeatResponse{}, nil
 	}
-	if fetchedAt.IsZero() {
+	if heartbeat {
 		if err := s.store.ReconcileNode(node, req.GetSandboxIds(), now); err != nil {
 			s.logger.Warn("scheduler heartbeat binding reconcile failed",
 				zap.String("node_id", req.GetNodeId()),
@@ -525,6 +544,9 @@ func (s *Service) UnregisterNode(_ context.Context, req *schedulerv1.UnregisterN
 	if nodeID == "" || serviceInstanceID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id and service_instance_id are required")
 	}
+
+	unlock := s.lockNodeReconcile(nodeID)
+	defer unlock()
 
 	unregisterErr := s.nodes.UnregisterObserved(nodeID, serviceInstanceID)
 	if unregisterErr != nil {
