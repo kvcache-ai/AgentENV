@@ -36,6 +36,9 @@ use super::{NetworkAddressPlan, NetworkError, HOST_VETH_PREFIX, MAX_SLOTS, NETNS
 static HOST_NS_FD: OnceLock<OwnedFd> = OnceLock::new();
 
 const ARP_RETRANS_TIME_MS: &str = "100";
+/// ARP probes before a neighbor entry fails. Restored Windows guests can
+/// answer late; the default of 3 probes fails after about 300 ms.
+const ARP_MCAST_SOLICIT: &str = "15";
 const NEIGH_SYSCTL_RETRIES: usize = 5;
 const NEIGH_SYSCTL_RETRY_DELAY_MS: u64 = 20;
 
@@ -297,6 +300,10 @@ impl Slot {
         // Reduce ARP retransmit delay for faster resume (issue #272)
         Self::tune_neigh_retrans_time_ms("tap0");
         Self::tune_neigh_retrans_time_ms("vpeer");
+        // Restored guests can reply to ARP late; keep probing longer, and
+        // announce tap0 with its on-link address so guests accept the ARP.
+        Self::tune_neigh_sysctl("tap0", "mcast_solicit", ARP_MCAST_SOLICIT);
+        Self::tune_conf_sysctl("tap0", "arp_announce", "1");
 
         // IPTables Setup
         Self::configure_namespace_iptables_rules(
@@ -618,10 +625,26 @@ impl Slot {
     }
 
     fn tune_neigh_retrans_time_ms(interface: &str) {
-        let retrans_path = format!("/proc/sys/net/ipv4/neigh/{interface}/retrans_time_ms");
+        Self::tune_neigh_sysctl(interface, "retrans_time_ms", ARP_RETRANS_TIME_MS);
+    }
 
+    fn tune_neigh_sysctl(interface: &str, name: &str, value: &str) {
+        Self::write_sysctl(
+            &format!("/proc/sys/net/ipv4/neigh/{interface}/{name}"),
+            value,
+        );
+    }
+
+    fn tune_conf_sysctl(interface: &str, name: &str, value: &str) {
+        Self::write_sysctl(
+            &format!("/proc/sys/net/ipv4/conf/{interface}/{name}"),
+            value,
+        );
+    }
+
+    fn write_sysctl(path: &str, value: &str) {
         for attempt in 0..=NEIGH_SYSCTL_RETRIES {
-            match fs::write(&retrans_path, ARP_RETRANS_TIME_MS) {
+            match fs::write(path, value) {
                 Ok(()) => {
                     return;
                 }
@@ -630,20 +653,18 @@ impl Slot {
                         && attempt < NEIGH_SYSCTL_RETRIES =>
                 {
                     debug!(
-                        interface,
-                        path = %retrans_path,
+                        path = %path,
                         attempt = attempt + 1,
                         error = %err,
-                        "ARP retransmit sysctl not ready; retrying"
+                        "interface sysctl not ready; retrying"
                     );
                     thread::sleep(Duration::from_millis(NEIGH_SYSCTL_RETRY_DELAY_MS));
                 }
                 Err(err) => {
                     warn!(
-                        interface,
-                        path = %retrans_path,
+                        path = %path,
                         error = %err,
-                        "failed to configure ARP retransmit delay"
+                        "failed to configure interface sysctl"
                     );
                     return;
                 }

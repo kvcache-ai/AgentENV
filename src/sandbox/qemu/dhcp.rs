@@ -25,11 +25,16 @@ const OPT_PAD: u8 = 0;
 const OPT_NETMASK: u8 = 1;
 const OPT_ROUTER: u8 = 3;
 const OPT_DNS: u8 = 6;
+const OPT_CLASSLESS_STATIC_ROUTE: u8 = 121;
+const OPT_MICROSOFT_CLASSLESS_STATIC_ROUTE: u8 = 249;
 const OPT_REQUESTED_IP: u8 = 50;
 const OPT_LEASE_TIME: u8 = 51;
 const OPT_MESSAGE_TYPE: u8 = 53;
 const OPT_SERVER_ID: u8 = 54;
 const OPT_END: u8 = 255;
+
+/// Link-local address the guest's envd uses to read startup metadata.
+const METADATA_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 
 pub(super) struct DhcpServer {
     task: JoinHandle<()>,
@@ -108,6 +113,18 @@ impl DhcpServer {
         });
         Ok(Self { task })
     }
+}
+
+/// Windows does not send link-local destinations through the default route,
+/// so the metadata route must be explicit. The default route is repeated
+/// because RFC 3442 clients ignore the router option when this option is present.
+fn classless_static_routes(gateway: Ipv4Addr) -> Vec<u8> {
+    let mut routes = vec![0]; // 0.0.0.0/0
+    routes.extend_from_slice(&gateway.octets());
+    routes.push(32);
+    routes.extend_from_slice(&METADATA_IP.octets());
+    routes.extend_from_slice(&gateway.octets());
+    routes
 }
 
 /// Options of a packet, validated through `OPT_END`. Returns `None` for a
@@ -205,10 +222,13 @@ fn reply(request: &[u8], guest: &GuestIpv4) -> Option<(Vec<u8>, Ipv4Addr)> {
             // snapshot restore without renewing.
             options.push((OPT_LEASE_TIME, u32::MAX.to_be_bytes().to_vec()));
         }
+        let routes = classless_static_routes(guest.gateway);
         options.extend([
             (OPT_NETMASK, guest.netmask.octets().to_vec()),
             (OPT_ROUTER, guest.gateway.octets().to_vec()),
             (OPT_DNS, guest.dns.octets().to_vec()),
+            (OPT_CLASSLESS_STATIC_ROUTE, routes.clone()),
+            (OPT_MICROSOFT_CLASSLESS_STATIC_ROUTE, routes),
         ]);
     }
     for (code, value) in options {
@@ -282,6 +302,37 @@ mod tests {
     }
 
     #[test]
+    fn replies_route_the_metadata_service_through_the_gateway() {
+        let routes = vec![
+            0, // 0.0.0.0/0
+            169, 254, 0, 22, // via the gateway
+            32, // 169.254.169.254/32
+            169, 254, 169, 254, // destination
+            169, 254, 0, 22, // via the gateway
+        ];
+        for request_packet in [
+            request(&[(OPT_MESSAGE_TYPE, &[DISCOVER])]),
+            request(&[
+                (OPT_MESSAGE_TYPE, &[REQUEST]),
+                (OPT_REQUESTED_IP, &[169, 254, 0, 21]),
+                (OPT_SERVER_ID, &[169, 254, 0, 22]),
+            ]),
+        ] {
+            let (reply, _) = reply(&request_packet, &guest()).unwrap();
+            assert_eq!(
+                option(&reply, OPT_CLASSLESS_STATIC_ROUTE),
+                Some(routes.as_slice())
+            );
+            assert_eq!(
+                option(&reply, OPT_MICROSOFT_CLASSLESS_STATIC_ROUTE),
+                Some(routes.as_slice())
+            );
+            // The router option stays for clients that ignore classless routes.
+            assert_eq!(option(&reply, OPT_ROUTER), Some(&[169, 254, 0, 22][..]));
+        }
+    }
+
+    #[test]
     fn request_for_the_slot_address_is_acknowledged() {
         let (ack, destination) = reply(
             &request(&[
@@ -333,6 +384,10 @@ mod tests {
         assert_eq!(&ack[12..16], &[169, 254, 0, 21]);
         assert_eq!(option(&ack, OPT_LEASE_TIME), None);
         assert_eq!(option(&ack, OPT_DNS), Some(&[10, 1, 2, 1][..]));
+        assert_eq!(
+            option(&ack, OPT_CLASSLESS_STATIC_ROUTE),
+            Some(classless_static_routes(guest().gateway).as_slice())
+        );
     }
 
     #[test]
