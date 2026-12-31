@@ -254,6 +254,10 @@ systemctl() {
             esac ;;
         Requires)
             case "${!#}" in
+                shared.target)
+                    [[ $scenario == orphan-* ]] || exit 2
+                    printf 'Id=shared.target\nLoadState=loaded\nActiveState=inactive\nWantedBy=default.target\nAfter=tmp.mount\nBefore=tmp.mount\n'
+                    if [[ $scenario == orphan-started ]]; then echo InactiveExitTimestampMonotonic=123; fi ;;
                 first.target|second.target)
                     printf 'Id=%s\nActiveState=inactive\nWantedBy=default.target\n' "${!#}"
                     if [[ $scenario == shared-open && ${!#} == second.target ]]; then return 0; fi
@@ -268,6 +272,13 @@ systemctl() {
                         *) printf 'LoadState=loaded\nActiveState=inactive\n' ;;
                     esac ;;
                 tmp.mount)
+                    if [[ $scenario == orphan-* ]]; then
+                        printf 'Id=tmp.mount\nLoadState=loaded\nActiveState=inactive\nAfter=shared.target\nBefore=shared.target\n'
+                        if [[ $scenario == orphan-independent ]]; then echo WantedBy=shared.target default.target
+                        else echo WantedBy=shared.target; fi
+                        if [[ $scenario == orphan-mandatory ]]; then echo RequiredBy=default.target; fi
+                        return
+                    fi
                     if [[ $scenario == branch-* ]]; then
                         printf 'Id=tmp.mount\nWantedBy=default.target\nLoadState=loaded\nActiveState=inactive\nAfter=loop.service\n'
                         if [[ $scenario != branch-linear ]]; then echo Before=loop.service; fi
@@ -367,6 +378,9 @@ systemctl() {
         LoadState)
             echo "Id=$7"
             echo "$7" >selected
+            if [[ ${scenario:-} == orphan-* ]]; then
+                if [[ $scenario == orphan-isolate ]]; then echo AllowIsolate=yes; else echo AllowIsolate=no; fi
+            fi
             case "$7" in
                 missing.target|runlevel*.target) echo LoadState=not-found ;;
                 *) echo LoadState=loaded ;;
@@ -381,8 +395,11 @@ systemctl() {
                 Wants,Requires,BindsTo,Upholds)
                     if [[ $6 == default.target ]]; then
                         echo shared.target
+                        if [[ $scenario == orphan-independent || $scenario == orphan-mandatory ]]; then echo tmp.mount; fi
                     elif [[ $6 == shared.target ]]; then
-                        if [[ $scenario == branch-* ]]; then
+                        if [[ $scenario == orphan-* ]]; then
+                            echo tmp.mount
+                        elif [[ $scenario == branch-* ]]; then
                             echo tmp.mount loop.service
                         elif [[ $scenario == shared-optional ]]; then
                             echo wide80.service
@@ -399,13 +416,16 @@ systemctl() {
                 Requires,BindsTo)
                     if [[ $6 == default.target ]]; then
                         echo helper.service
+                        if [[ $scenario == orphan-mandatory ]]; then echo tmp.mount; fi
                         if [[ $scenario == conflict-mandatory ]]; then echo wide80.service; fi
                         if [[ $scenario == child-mandatory ]]; then echo child.service; fi
                     fi ;;
                 RequiredBy,*) if [[ $scenario == wide ]]; then echo default.target; fi ;;
                 Id) echo "$6" >selected; echo "$6" ;;
                 WantedBy,*)
-                    if [[ ${scenario:-} == maintenance ]]; then
+                    if [[ ${scenario:-} == orphan-* && $6 == tmp.mount ]]; then
+                        echo shared.target
+                    elif [[ ${scenario:-} == maintenance ]]; then
                         return 0
                     elif [[ ${scenario:-} == stale-* && $6 == tmp.mount ]]; then
                         touch queued
@@ -615,6 +635,15 @@ result=0
 scenario=peer-unevaluated run_probe 2>error || result=$?
 test "$result" = 1
 grep -Fxq 'tmp.mount failed to become active' error
+
+# Dropping the only requester can orphan its wanted mount before the first poll.
+scenario=orphan-cycle run_probe
+for state in isolate independent started mandatory; do
+    result=0
+    scenario=orphan-"$state" run_probe 2>error || result=$?
+    test "$result" = 1
+    grep -Fxq 'tmp.mount failed to become active' error
+done
 
 # A wanted unit and the job it requires can both disappear in one cycle.
 scenario=branch-cycle run_probe

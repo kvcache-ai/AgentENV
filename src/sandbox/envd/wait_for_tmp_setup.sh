@@ -91,11 +91,13 @@ EOF_KERNEL
     # list-dependencies includes Requisite=, which only checks state.
     # Walk reverse start dependencies one level per query, deduplicating
     # cycles. Resolve aliases such as default.target to the canonical ID.
-    info=$(systemctl show -p LoadState -p Id -- "$target") || exit 1
+    info=$(systemctl show -p LoadState -p Id,AllowIsolate -- "$target") || exit 1
     load=
+    isolate=yes
     while IFS= read -r field; do
         case "$field" in
             Id=*) target=${field#Id=} ;;
+            AllowIsolate=*) isolate=${field#AllowIsolate=} ;;
             LoadState=*) load=${field#LoadState=} ;;
         esac
     done <<EOF_TARGET
@@ -105,6 +107,7 @@ EOF_TARGET
     # requested boot unit cannot be loaded (including default.target).
     case "$load" in
         not-found|masked|error|bad-setting)
+            isolate=yes
             target=$(systemctl show --value -p Id -- rescue.target) || exit 1 ;;
     esac
     reaches_target WantedBy,RequiredBy,BoundBy,UpheldBy "$1"
@@ -178,6 +181,7 @@ reaches_target() {
 # the boot target is cut. Never excuse an observed or mandatory start.
 dropped_at_boot() {
     requesters_seen=
+    orphan_edges=
     reset_conflicts
     cut=false
     while [ "$#" -gt 0 ]; do
@@ -196,6 +200,24 @@ dropped_at_boot() {
         done
     done
     "$cut"
+}
+
+# Outside isolate mode systemd garbage-collects jobs orphaned by cycle
+# breaking. Remember a never-dispatched child only for its sole reachable
+# requester, so an unrelated idle ordering peer cannot explain a missed start.
+remember_orphan() {
+    [ "$isolate" = no ] && [ "$branch_unit" = "$node" ] && "$branch_loaded" || return 0
+    [ -n "$orders_before" ] && [ -n "$orders_after" ] || return 0
+    boot_closure reachable
+    sole=
+    for parent in $parents; do
+        case "$reachable" in *" $parent "*) ;; *) continue ;; esac
+        if [ -n "$sole" ] && [ "$sole" != "$parent" ]; then return 0; fi
+        sole=$parent
+    done
+    if [ -n "$sole" ] && [ "$sole" != "$target" ]; then
+        orphan_edges="$orphan_edges $sole|$node"
+    fi
 }
 
 # Losing a Requires= or BindsTo= job to a conflict or ordering cycle also
@@ -238,6 +260,7 @@ branch_conflicts() {
                     case " $branch_protected " in *" $branch_unit "*) dispatched=true ;; esac
                     if ! "$dispatched"; then
                         if winning_conflict "$conflicts" || dropped_by_ordering_cycle; then return 0; fi
+                        remember_orphan
                         # If a cycle removes this entire branch, its last
                         # member can still trace the cycle through earlier
                         # unstarted members of the same Requires/BindsTo walk.
@@ -380,14 +403,19 @@ boot_closure() {
     esac
 }
 
-# Cycle peers must be required by this branch, mandatory at boot, or
-# demonstrably started. Ordering alone pulls in no jobs.
+# Ordering alone pulls in no jobs. Include children that would be
+# orphaned if this particular requester were removed.
 dropped_by_ordering_cycle() {
     [ -n "$orders_before" ] && [ -n "$orders_after" ] || return 1
     boot_closure mandatory
     case "$mandatory" in *" $branch_unit "*) return 1 ;; esac
     required_peers=$mandatory
-    if "$branch_loaded"; then required_peers="$required_peers$idle_required "; fi
+    if "$branch_loaded"; then
+        required_peers="$required_peers$idle_required "
+        for edge in $orphan_edges; do
+            if [ "${edge%|*}" = "$branch_unit" ]; then required_peers="$required_peers${edge#*|} "; fi
+        done
+    fi
     # Walk backwards through prerequisites, not every service ordered
     # after tmpfiles. Query each predecessor at most once.
     predecessors=$orders_after
