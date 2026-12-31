@@ -36,7 +36,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b78d7040.js";
+            window.path_to_searchindex_js = "../searchindex-faa999ca.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-cef4960d.js"></script>
@@ -318,15 +318,20 @@ timeout limit.</p>
 <p>Both GET and PATCH return a <code>limits</code> object. An unset or unsupported limit
 has value <code>0</code>.</p>
 <h2 id="multi-node-deployments"><a class="header" href="#multi-node-deployments">Multi-Node Deployments</a></h2>
-<p>Runtime nodes authenticate requests and enforce ownership themselves. The
-gateway additionally rejects unknown or banned team keys before scheduling: it
-asks a runtime node who the key authenticates as (<code>GET /internal/auth</code>) and
-keeps the answer for 10 seconds. It needs no access to the metadata catalog and
-no configuration for team keys. The gateway checks the admin key itself; while
-no node is active, it answers team keys with <code>503 Service Unavailable</code>.</p>
-<p>The gateway serves <code>GET /nodes</code> without forwarding it to a node, so there a
-revoked key or a change to a team’s admin status can take 10 seconds longer to
-take effect.</p>
+<p>Runtime nodes authenticate requests and enforce ownership. The gateway checks
+the deployment admin key locally. For team keys, it asks a runtime node for
+the caller’s identity (<code>GET /internal/auth</code>) and caches the answer for 10 seconds.
+It needs no access to the metadata catalog or configuration for team keys.</p>
+<p>When no active node is available, the scheduler can select a draining node
+with a fresh heartbeat for this identity check. An admin team can therefore
+restore a node to <code>ready</code> even after draining every node. If the gateway
+cannot obtain a required identity check, it returns <code>503 Service Unavailable</code>.</p>
+<p>The gateway serves <code>GET /nodes</code> directly, so key revocation or a change in
+admin rights can take up to 10 seconds longer to take effect on this route
+than on the runtime. For <code>POST /nodes/{nodeID}</code>, the gateway uses the same
+cache and passes the caller’s credential and optional <code>X-Team-ID</code> through
+the scheduler. The target runtime checks the caller’s admin rights again
+using its own key cache and records the caller in the admin request log.</p>
 <p>The standalone metadata service authenticates its clients with the admin key, so
 it must receive <code>AENV_API_KEY</code> like the nodes and gateway.</p>
 <h2 id="upgrading"><a class="header" href="#upgrading">Upgrading</a></h2>
@@ -335,7 +340,9 @@ it must receive <code>AENV_API_KEY</code> like the nodes and gateway.</p>
 resources belong to <code>admin</code>. Run <code>server db migrate</code> to add the team tables.</li>
 <li>Template and snapshot <code>names</code> change from <code>alias</code> to <code>admin/alias</code>.</li>
 <li><code>GET /sandboxes</code> lists only the caller’s team’s sandboxes, including for the
-admin key. Use <code>GET /nodes</code> for node-wide counts.</li>
+admin key. Administrators can use <code>GET /nodes</code> for node-wide counts and
+<code>GET /nodes/{nodeID}/sandboxes</code> to list running user sandboxes across all
+teams on one node.</li>
 <li>Custom extension hooks receive <code>teamId</code>
 (<a href="./custom-extension/lifecycle-hooks.html">Lifecycle Hooks</a>).</li>
 <li>Each team builds from its own BuildKit cache, so the first build after the
