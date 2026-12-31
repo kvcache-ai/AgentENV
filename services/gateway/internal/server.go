@@ -57,6 +57,7 @@ type ServerOptions struct {
 	DebugMode                   bool
 	SandboxProxyDomains         []string
 	QueryOnlySchedulerClient    schedulerv1.SchedulerClient
+	BindingCacheTTL             time.Duration
 	// ClusterListNodeTimeout bounds each node call of a cluster sandbox list.
 	// Zero sets no limit per node, and only RequestTimeout bounds the list.
 	ClusterListNodeTimeout time.Duration
@@ -72,6 +73,7 @@ type Server struct {
 	proxyTransport     *http.Transport
 	requestTimeout     time.Duration
 	maxRespSize        int64
+	bindingCache       *bindingCache
 	// debugMode, when true, enables debug-only behaviors such as exposing
 	// the backend node id on proxied responses via the x-agentenv-node-id
 	// header. Off by default; toggled via GatewayConfig.DebugMode.
@@ -113,6 +115,7 @@ func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, 
 		proxyTransport:      proxyTransport,
 		requestTimeout:      options.RequestTimeout,
 		maxRespSize:         options.MaxResponseSize,
+		bindingCache:        newBindingCache(options.BindingCacheTTL, options.RequestTimeout),
 		apiKey:              []byte(options.APIKey),
 		debugMode:           options.DebugMode,
 		sandboxProxyDomains: sandboxProxyDomains,
@@ -121,6 +124,22 @@ func NewServer(logger *zap.Logger, schedulerClient schedulerv1.SchedulerClient, 
 		scheduleHintMaxBodyBytes:    options.ScheduleHintMaxBodyBytes,
 		scheduleHintRejectOversized: options.ScheduleHintRejectOversized,
 	}, nil
+}
+
+func (s *Server) lookupNode(ctx context.Context, sandboxID string) (*schedulerv1.Node, error) {
+	lookup := func(ctx context.Context) (*schedulerv1.Node, error) {
+		rpcStart := time.Now()
+		resp, err := s.queryOnlyScheduler.LookupNode(ctx, &schedulerv1.LookupNodeRequest{SandboxId: sandboxID})
+		recordGatewaySchedulerRPC("LookupNode", rpcStart, err)
+		if err != nil {
+			return nil, err
+		}
+		return resp.GetNode(), nil
+	}
+	if s.bindingCache != nil {
+		return s.bindingCache.lookup(ctx, sandboxID, lookup)
+	}
+	return lookup(ctx)
 }
 
 // newProxyTransport builds the transport shared by all reverse proxies
@@ -278,9 +297,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	buildReadFallback := false
 
 	if hasSandbox {
-		rpcStart := time.Now()
-		resp, err := s.queryOnlyScheduler.LookupNode(routingCtx, &schedulerv1.LookupNodeRequest{SandboxId: sandboxID})
-		recordGatewaySchedulerRPC("LookupNode", rpcStart, err)
+		resolvedNode, err := s.lookupNode(routingCtx, sandboxID)
 		if buildReadRequest && status.Code(err) == codes.NotFound {
 			// Completed and v2 template builds use the shared metadata catalog.
 			hasSandbox = false
@@ -291,7 +308,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			s.writeSchedulerError(w, err)
 			return
 		} else {
-			node = resp.GetNode()
+			node = resolvedNode
 		}
 	}
 	if !hasSandbox {

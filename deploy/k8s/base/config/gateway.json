@@ -6,6 +6,7 @@
     "metrics_listen_addr": ":9102",
     "scheduler_addr": "agentenv-scheduler:9090",
     "request_timeout": "90s",
+    "binding_cache_ttl": "0s",
     "forward_response_size": 4194304,
     "sandbox_proxy_domains": []
   }

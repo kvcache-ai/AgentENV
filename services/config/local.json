@@ -21,6 +21,7 @@
     "scheduler_addr": "127.0.0.1:9090",
     "query_only_scheduler_addr": "",
     "request_timeout": "90s",
+    "binding_cache_ttl": "0s",
     "forward_response_size": 4194304,
     "sandbox_proxy_domains": []
   }
