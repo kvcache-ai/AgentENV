@@ -240,7 +240,7 @@ vcpu_count = 2
 [envd]
 # Expected envd version baked into the tools drive.
 version = "0.5.15"
-# Maximum envd initialization wait in seconds (60 = 1 minute).
+# Readiness budget in seconds for envd and cold-boot systemd /tmp setup.
 init_timeout_secs = 60
 # envd readiness polling interval in milliseconds.
 poll_ms = 3

@@ -873,36 +873,42 @@ impl FirecrackerSandbox {
         let Some(envd_instance) = self.envd_instance.as_ref() else {
             return Err(anyhow::anyhow!("envd instance not initialized"));
         };
+        let started = std::time::Instant::now();
         envd_instance
             .wait_for_ready(
                 self.runtime_policy.envd_timeout,
                 self.runtime_policy.envd_poll_interval,
             )
             .await?;
-        if let Some(tools) = &self.resources.tools_ublk_device {
-            let _ = UblkDeviceManager::global()
-                .notify_sandbox_ready(&[tools.canonical_image_config_path()])
-                .await;
-        }
-        if let Some(device) = &self.resources.mem_ublk_device {
-            UblkDeviceManager::global()
-                .notify_sandbox_ready(&[device.canonical_image_config_path()])
-                .await;
-        }
-        if let Some(runtime) = &self.resources.rootfs_runtime {
-            if let Some(source) = &self.launch.common().sandbox.rootfs_image_config {
-                UblkDeviceManager::global()
-                    .notify_sandbox_ready(&[&source.image_config_path, &runtime.image_config_path])
-                    .await;
-            }
-        }
-        envd_instance
-            .init(
-                self.launch.common().sandbox.env_vars.clone(),
-                self.launch.common().sandbox.default_workdir.clone(),
-                self.launch.common().sandbox.default_user.clone(),
+        let deadline = if matches!(&self.launch, LaunchMode::Fresh(_)) {
+            Some(
+                tokio::time::Instant::from_std(started)
+                    .checked_add(self.runtime_policy.envd_timeout)
+                    .context("envd readiness deadline out of range")?,
             )
-            .await?;
+        } else {
+            None
+        };
+        crate::sandbox::envd::readiness_phase(
+            deadline,
+            "notifying ublk of sandbox readiness",
+            self.notify_ublk_ready(),
+        )
+        .await?;
+        let config = &self.launch.common().sandbox;
+        let vars = config.env_vars.clone();
+        let workdir = config.default_workdir.clone();
+        let user = config.default_user.clone();
+        // A fresh guest can serve envd requests before PID 1 finishes setting up
+        // /tmp. Both external readiness and template capture pass through here.
+        if let Some(deadline) = deadline {
+            envd_instance
+                .init_with_deadline(vars, workdir, user, Some(deadline))
+                .await?;
+            envd_instance.wait_for_tmp_setup(started, deadline).await?;
+        } else {
+            envd_instance.init(vars, workdir, user).await?;
+        }
 
         // The snapshot already carries mount state for its existing drives,
         // and init mounts fresh drives except read-only volumes. Only the
@@ -920,6 +926,26 @@ impl FirecrackerSandbox {
         }
 
         Ok(())
+    }
+
+    async fn notify_ublk_ready(&self) {
+        if let Some(tools) = &self.resources.tools_ublk_device {
+            UblkDeviceManager::global()
+                .notify_sandbox_ready(&[tools.canonical_image_config_path()])
+                .await;
+        }
+        if let Some(device) = &self.resources.mem_ublk_device {
+            UblkDeviceManager::global()
+                .notify_sandbox_ready(&[device.canonical_image_config_path()])
+                .await;
+        }
+        if let Some(runtime) = &self.resources.rootfs_runtime {
+            if let Some(source) = &self.launch.common().sandbox.rootfs_image_config {
+                UblkDeviceManager::global()
+                    .notify_sandbox_ready(&[&source.image_config_path, &runtime.image_config_path])
+                    .await;
+            }
+        }
     }
 
     async fn set_volume_freeze(

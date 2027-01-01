@@ -35,6 +35,26 @@ static ENVD_BOOTSTRAP_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .expect("build envd bootstrap HTTP client")
 });
 
+// Fresh boots share one deadline through the final /tmp probe.
+// Restores retain their existing per-operation timeouts.
+pub(crate) async fn readiness_phase<T>(
+    deadline: Option<tokio::time::Instant>,
+    phase: &'static str,
+    operation: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    let Some(deadline) = deadline else {
+        return Ok(operation.await);
+    };
+    // timeout_at polls even a zero-budget future once. Don't issue an init
+    // request after the previous phase has already exhausted the budget.
+    ensure!(tokio::time::Instant::now() < deadline, "timed out {phase}");
+    let result = tokio::time::timeout_at(deadline, operation)
+        .await
+        .with_context(|| format!("timed out {phase}"))?;
+    ensure!(tokio::time::Instant::now() < deadline, "timed out {phase}");
+    Ok(result)
+}
+
 #[derive(Clone)]
 pub(crate) struct EnvdInstance {
     config: Configuration,
@@ -155,29 +175,85 @@ impl EnvdInstance {
         }
     }
 
-    #[tracing::instrument(skip(self, env_vars))]
     pub(crate) async fn init(
         &self,
         env_vars: Option<HashMap<String, String>>,
         default_workdir: Option<String>,
         default_user: Option<String>,
     ) -> Result<()> {
+        self.init_with_deadline(env_vars, default_workdir, default_user, None)
+            .await
+    }
+
+    #[tracing::instrument(skip(self, env_vars))]
+    pub(crate) async fn init_with_deadline(
+        &self,
+        env_vars: Option<HashMap<String, String>>,
+        default_workdir: Option<String>,
+        default_user: Option<String>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<()> {
         let default_user = match default_user {
             Some(user) if user::needs_resolution(&user) => {
                 // Authenticate this runtime first, including after restore.
                 // Account setup runs before the sandbox becomes available.
-                self.post_init(None, Some("/".to_owned()), Some("root".to_owned()))
-                    .await?;
+                readiness_phase(
+                    deadline,
+                    "authenticating envd before resolving Dockerfile USER",
+                    self.post_init(None, Some("/".to_owned()), Some("root".to_owned())),
+                )
+                .await??;
+                let user_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                 Some(
-                    tokio::time::timeout(Duration::from_secs(30), self.resolve_default_user(&user))
-                        .await
-                        .context("timed out resolving Dockerfile USER")??,
+                    readiness_phase(
+                        Some(deadline.map_or(user_deadline, |d| d.min(user_deadline))),
+                        "resolving Dockerfile USER",
+                        self.resolve_default_user(&user),
+                    )
+                    .await??,
                 )
             }
             user => user,
         };
-        self.post_init(env_vars, default_workdir, default_user)
+        readiness_phase(
+            deadline,
+            "posting envd initialization",
+            self.post_init(env_vars, default_workdir, default_user),
+        )
+        .await?
+    }
+
+    pub(crate) async fn wait_for_tmp_setup(
+        &self,
+        started: std::time::Instant,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        // Keep the probe in one guest process. The outer deadline also covers
+        // connecting to envd and starting the process.
+        let executor = crate::sandbox::Executor::new(self.clone()).with_root_user();
+        let opts = crate::sandbox::ProcessOpts::default().with_cwd("/");
+        let probe = executor.run_command_with_opts(
+            "/agentenv/bin/busybox",
+            &["sh", "-c", include_str!("envd/wait_for_tmp_setup.sh")],
+            &opts,
+        );
+        let output = readiness_phase(Some(deadline), "waiting for guest /tmp setup", probe.boxed())
             .await
+            .with_context(|| {
+                format!(
+                    "timed out waiting for guest /tmp setup (configured timeout: {}s, readiness elapsed: {}ms) \
+                     (PID 1, tmp.mount, systemd-tmpfiles-setup.service)",
+                    deadline.into_std().duration_since(started).as_secs(),
+                    started.elapsed().as_millis()
+                )
+            })?
+            .context("checking guest /tmp setup via envd")?;
+        ensure!(
+            output.exit_code == 0,
+            "guest /tmp setup failed: {}",
+            output.stderr.trim()
+        );
+        Ok(())
     }
 
     async fn post_init(
@@ -462,6 +538,71 @@ mod tests {
         assert_eq!(body["envVars"]["HOME"], "/app");
         server.abort();
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn readiness_deadline_bounds_a_hung_init_post() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let envd = EnvdInstance::new(format!("http://{}", listener.local_addr()?), None);
+        // Keep the listener open but never respond to the init request.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            envd.init_with_deadline(None, None, None, Some(deadline)),
+        )
+        .await?
+        .expect_err("init POST must not outlive the readiness deadline");
+        assert!(error
+            .to_string()
+            .contains("timed out posting envd initialization"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readiness_deadline_caps_dockerfile_user_resolution() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let envd = EnvdInstance::new(format!("http://{}", listener.local_addr()?), None);
+        let app = Router::new()
+            .route("/init", post(|| async { StatusCode::NO_CONTENT }))
+            .route("/files", get(std::future::pending::<StatusCode>));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            envd.init_with_deadline(None, None, Some("0".to_owned()), Some(deadline)),
+        )
+        .await;
+        server.abort();
+        let error = result?.expect_err("USER lookup must share the readiness deadline");
+        assert!(error
+            .to_string()
+            .contains("timed out resolving Dockerfile USER"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readiness_rejects_a_probe_ready_at_the_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        // Both timers wake together. timeout_at polls the operation first.
+        let error = readiness_phase(
+            Some(deadline),
+            "waiting for guest /tmp setup",
+            tokio::time::sleep_until(deadline),
+        )
+        .await
+        .expect_err("a late success must not mark the guest ready");
+        assert_eq!(error.to_string(), "timed out waiting for guest /tmp setup");
+    }
+
+    #[tokio::test]
+    async fn expired_readiness_deadline_does_not_start_the_next_phase() {
+        let deadline = tokio::time::Instant::now();
+        let error = readiness_phase(Some(deadline), "initializing envd", async {
+            panic!("expired phase was polled");
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "timed out initializing envd");
     }
 
     #[tokio::test]
