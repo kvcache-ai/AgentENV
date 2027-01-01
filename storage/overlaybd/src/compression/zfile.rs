@@ -1621,7 +1621,7 @@ impl ZFileRO {
                 }
 
                 let start = state.decompress_clock.is_some().then(Instant::now);
-                let decomp = {
+                let decomp: Result<()> = (|| {
                     let block = if from_retry {
                         state.retry_block.as_deref().expect("retry buffer")
                     } else {
@@ -1659,7 +1659,7 @@ impl ZFileRO {
                             Ok(())
                         }
                     }
-                };
+                })();
                 if let (Some(clock), Some(t0)) = (state.decompress_clock.as_deref_mut(), start) {
                     *clock += t0.elapsed();
                 }
@@ -1853,6 +1853,7 @@ async fn load_jump_table(file: Arc<dyn VirtualFile>) -> Result<(HeaderTrailer, J
                 && trailer.is_sealed(),
             "trailer magic/type/sealed mismatch"
         );
+        ensure!(trailer.is_valid(&buf), "trailer digest validation failed");
 
         index_bytes = mul_u64_to_usize(trailer.index_size, 4, "index_size")?;
         ensure!(
@@ -4869,5 +4870,233 @@ mod tests {
             .expect("post-cancel offloaded read");
         assert_eq!(got, verify.len());
         assert_eq!(&verify[..], &raw_data[128 * 1024..256 * 1024]);
+    }
+
+    struct CorruptUntilEvictFile {
+        clean: Vec<u8>,
+        corrupted: Vec<u8>,
+        serve_corrupted: AtomicBool,
+        heal_on_evict_range: bool,
+        heal_on_evict_all: bool,
+        evicted_ranges: Mutex<Vec<(u64, u64)>>,
+        evict_all_calls: AtomicUsize,
+    }
+
+    impl CorruptUntilEvictFile {
+        fn new(
+            clean: Vec<u8>,
+            corrupted: Vec<u8>,
+            heal_on_evict_range: bool,
+            heal_on_evict_all: bool,
+        ) -> Self {
+            Self {
+                clean,
+                corrupted,
+                serve_corrupted: AtomicBool::new(true),
+                heal_on_evict_range,
+                heal_on_evict_all,
+                evicted_ranges: Mutex::new(Vec::new()),
+                evict_all_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn evicted_ranges(&self) -> Vec<(u64, u64)> {
+            self.evicted_ranges
+                .lock()
+                .expect("evicted_ranges poisoned")
+                .clone()
+        }
+
+        fn evict_all_calls(&self) -> usize {
+            self.evict_all_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualFile for CorruptUntilEvictFile {
+        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+            let src = if self.serve_corrupted.load(Ordering::SeqCst) {
+                &self.corrupted
+            } else {
+                &self.clean
+            };
+            if len == 0 || offset >= src.len() as u64 {
+                return Ok(Bytes::new());
+            }
+            let end = offset.saturating_add(len as u64).min(src.len() as u64) as usize;
+            Ok(Bytes::copy_from_slice(&src[offset as usize..end]))
+        }
+
+        async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+            let bytes = self.read_at(offset, dst.len()).await?;
+            dst[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+
+        async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+            bail!("read-only test fixture")
+        }
+
+        async fn size(&self) -> Result<u64> {
+            Ok(self.clean.len() as u64)
+        }
+
+        async fn evict_range(&self, offset: u64, len: u64) -> Result<()> {
+            self.evicted_ranges
+                .lock()
+                .expect("evicted_ranges poisoned")
+                .push((offset, len));
+            if self.heal_on_evict_range {
+                self.serve_corrupted.store(false, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        async fn evict_all(&self) -> Result<()> {
+            self.evict_all_calls.fetch_add(1, Ordering::SeqCst);
+            if self.heal_on_evict_all {
+                self.serve_corrupted.store(false, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    async fn build_zfile_bytes(algo: u8, raw_data: &[u8], verify: u8) -> Vec<u8> {
+        let src = Arc::new(CountingMemoryFile::new(raw_data.to_vec()));
+        let dst = Arc::new(CountingMemoryFile::new(Vec::new()));
+        let opt = CompressOptions::new(algo, 4096, verify);
+        zfile_compress(src, dst.clone(), &CompressArgs::new(opt))
+            .await
+            .expect("compress fixture");
+        let bytes = dst.data.lock().expect("data mutex poisoned").clone();
+        bytes
+    }
+
+    fn corrupt_block_payload(bytes: &[u8], block_begin: u64, encoded_len: u64) -> Vec<u8> {
+        let mut corrupted = bytes.to_vec();
+        let start = block_begin as usize;
+        let end = start + encoded_len as usize;
+        // Overwrite the compressed payload so both LZ4 and Zstd decoders fail cleanly.
+        corrupted[start..end].fill(0xFF);
+        corrupted
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn decode_batch_inline_evicts_and_retries_full_block_decompress_error() {
+        let raw_data = sample_data(8192);
+        for algo in [CompressOptions::LZ4, CompressOptions::ZSTD] {
+            let clean = build_zfile_bytes(algo, &raw_data, 0).await;
+            let probe = zfile_open_ro(Arc::new(CountingMemoryFile::new(clean.clone())), false)
+                .await
+                .expect("open clean fixture");
+            let block0_begin = probe.jump_table.offset_at(0).expect("block 0 begin");
+            let block0_end = probe.jump_table.offset_at(1).expect("block 0 end");
+            let block0_len = block0_end - block0_begin;
+            let corrupted = corrupt_block_payload(&clean, block0_begin, block0_len);
+
+            let backing = Arc::new(CorruptUntilEvictFile::new(clean, corrupted, true, false));
+            let ro = zfile_open_ro(backing.clone(), false)
+                .await
+                .expect("open fixture");
+
+            let mut out = vec![0u8; 4096];
+            let (res, obs) = ro.pread_observed(&DirectRead, &mut out, 0, true).await;
+            assert_eq!(res.expect("full-block retry should succeed"), 4096);
+            assert_eq!(&out[..], &raw_data[..4096]);
+            assert_eq!(obs.stats.decompress_retries, 1);
+            assert_eq!(backing.evicted_ranges(), vec![(block0_begin, block0_len)]);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn decode_batch_inline_evicts_and_retries_partial_block_decompress_error() {
+        let raw_data = sample_data(8192);
+        for algo in [CompressOptions::LZ4, CompressOptions::ZSTD] {
+            let clean = build_zfile_bytes(algo, &raw_data, 0).await;
+            let probe = zfile_open_ro(Arc::new(CountingMemoryFile::new(clean.clone())), false)
+                .await
+                .expect("open clean fixture");
+            let block0_begin = probe.jump_table.offset_at(0).expect("block 0 begin");
+            let block0_end = probe.jump_table.offset_at(1).expect("block 0 end");
+            let block0_len = block0_end - block0_begin;
+            let corrupted = corrupt_block_payload(&clean, block0_begin, block0_len);
+
+            let backing = Arc::new(CorruptUntilEvictFile::new(clean, corrupted, true, false));
+            let ro = zfile_open_ro(backing.clone(), false)
+                .await
+                .expect("open fixture");
+
+            let mut out = vec![0u8; 1000];
+            let (res, obs) = ro.pread_observed(&DirectRead, &mut out, 123, true).await;
+            assert_eq!(res.expect("partial-block retry should succeed"), 1000);
+            assert_eq!(&out[..], &raw_data[123..1123]);
+            assert_eq!(obs.stats.decompress_retries, 1);
+            assert_eq!(backing.evicted_ranges(), vec![(block0_begin, block0_len)]);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn decode_batch_inline_exhausts_decompress_retries_on_permanent_corruption() {
+        let raw_data = sample_data(8192);
+        let clean = build_zfile_bytes(CompressOptions::ZSTD, &raw_data, 0).await;
+        let probe = zfile_open_ro(Arc::new(CountingMemoryFile::new(clean.clone())), false)
+            .await
+            .expect("open clean fixture");
+        let block0_begin = probe.jump_table.offset_at(0).expect("block 0 begin");
+        let block0_end = probe.jump_table.offset_at(1).expect("block 0 end");
+        let block0_len = block0_end - block0_begin;
+        let corrupted = corrupt_block_payload(&clean, block0_begin, block0_len);
+
+        let backing = Arc::new(CorruptUntilEvictFile::new(clean, corrupted, false, false));
+        let ro = zfile_open_ro(backing.clone(), false)
+            .await
+            .expect("open fixture");
+
+        let mut out = vec![0u8; 4096];
+        let (res, obs) = ro.pread_observed(&DirectRead, &mut out, 0, true).await;
+        assert!(res.is_err(), "permanent corruption must still fail");
+        assert_eq!(obs.stats.decompress_retries, 3);
+        assert_eq!(
+            backing.evicted_ranges(),
+            vec![(block0_begin, block0_len); 3]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn load_jump_table_validates_trailer_digest_and_retries_on_evict() {
+        let raw_data = sample_data(8192);
+        let clean = build_zfile_bytes(CompressOptions::LZ4, &raw_data, 0).await;
+        let mut corrupted = clean.clone();
+        let trailer_offset = corrupted.len() - HEADER_TRAILER_SPACE;
+        // Flip a bit in the trailer's stored CRC32C digest without breaking magic/type/sealed.
+        corrupted[trailer_offset + 28] ^= 0x01;
+
+        let unhealed = Arc::new(CorruptUntilEvictFile::new(
+            clean.clone(),
+            corrupted.clone(),
+            false,
+            false,
+        ));
+        let err = match zfile_open_ro(unhealed, false).await {
+            Ok(_) => panic!("corrupted trailer digest must fail without retry"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("trailer digest validation failed"),
+            "unexpected error: {err:#}"
+        );
+
+        let healed = Arc::new(CorruptUntilEvictFile::new(clean, corrupted, false, true));
+        let ro = zfile_open_ro(healed.clone(), true)
+            .await
+            .expect("verify=true should evict and recover from corrupt trailer");
+        assert_eq!(healed.evict_all_calls(), 1);
+        let mut out = vec![0u8; raw_data.len()];
+        let n = ro
+            .pread(&mut out, 0)
+            .await
+            .expect("read after trailer recovery");
+        assert_eq!(n, raw_data.len());
+        assert_eq!(out, raw_data);
     }
 }
