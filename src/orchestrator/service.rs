@@ -3213,7 +3213,7 @@ where
 
     async fn run_shutdown_cleanup(self: &Arc<Self>) -> Result<()> {
         const MAX_SHUTDOWN_PASSES: usize = 3;
-        let mut last_failures = Vec::new();
+        let mut last_failures = HashMap::new();
 
         // Preserve recoverable sandboxes by pausing running VMs before process exit.
         for pass in 1..=MAX_SHUTDOWN_PASSES {
@@ -3236,7 +3236,6 @@ where
             if sandboxes.is_empty() {
                 break;
             }
-            last_failures.clear();
 
             info!(
                 pass,
@@ -3246,6 +3245,11 @@ where
 
             for metadata in sandboxes {
                 let sandbox_id = metadata.id;
+                // This pass handles the sandbox again, so drop its earlier
+                // failure. A sandbox that is no longer listed keeps its
+                // failure: a failed pause may have discarded it, and then no
+                // later pass can preserve it.
+                last_failures.remove(&sandbox_id);
                 let metadata = match metadata.state {
                     SandboxState::Paused => {
                         unreachable!("paused sandboxes should have been filtered out")
@@ -3267,7 +3271,7 @@ where
                                     pass,
                                     "failed to wait for sandbox transition during orchestrator shutdown"
                                 );
-                                last_failures.push(format!("{sandbox_id}: {err}"));
+                                last_failures.insert(sandbox_id, format!("{sandbox_id}: {err}"));
                                 continue;
                             }
                         }
@@ -3282,7 +3286,7 @@ where
                         self.pause_sandbox_inner(sandbox_id, force).await
                     };
                     if let Err(err) = result {
-                        last_failures.push(format!("{sandbox_id}: {err}"));
+                        last_failures.insert(sandbox_id, format!("{sandbox_id}: {err}"));
                     }
                 }
             }
@@ -3295,7 +3299,7 @@ where
                 pass,
                 failures = last_failures.len(),
                 max_passes = MAX_SHUTDOWN_PASSES,
-                "shutdown preservation pass completed with failures"
+                "sandbox failures remain after shutdown preservation pass"
             );
         }
 
@@ -3314,7 +3318,7 @@ where
         if !last_failures.is_empty() {
             return Err(OrchestratorError::InternalError(format!(
                 "failed to preserve all sandboxes during shutdown after {MAX_SHUTDOWN_PASSES} passes: {}",
-                last_failures.join(", ")
+                last_failures.into_values().collect::<Vec<_>>().join(", ")
             )));
         }
 
