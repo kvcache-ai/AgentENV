@@ -49,6 +49,7 @@ FROM build-deps AS builder
 ARG CARGO_PROFILE
 
 COPY . .
+RUN cc -std=c11 -O2 -Wall -Wextra -Werror -static -s src/sandbox/envd/benchmark_pretouch.c -o /out-benchmark-pretouch
 # Only the final compilation depends on the source revision, not cargo chef cook.
 ARG AENV_GIT_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
@@ -126,6 +127,7 @@ COPY --from=deps-stage /workspace/env /workspace/env
 # `RUN chmod` layer that would duplicate every binary.
 COPY --from=builder --chmod=0755 /out-uvm-ublk-daemon /usr/local/bin/uvm-ublk-daemon
 COPY --from=builder --chmod=0755 /out-server /server
+COPY --from=builder --chmod=0755 /out-benchmark-pretouch /benchmark-pretouch
 
 COPY config/default.toml /workspace/config/default.toml
 ENV AENV_CONFIG_PATH=/workspace/config/default.toml

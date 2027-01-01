@@ -26,6 +26,12 @@ pub struct FirecrackerSandboxFactory {
 }
 
 impl FirecrackerSandboxFactory {
+    /// Configure a dedicated server before spawning node services.
+    pub fn configure_benchmark_worker() -> Result<()> {
+        super::benchmark::pretouch_binary()?;
+        super::benchmark::configure()
+    }
+
     pub fn new() -> Self {
         Self {
             cpu_config_arc: None,
