@@ -3,6 +3,7 @@
 set -eu
 probe=$(dirname "$0")/../../../src/sandbox/envd/wait_for_tmp_setup.sh
 work=$(mktemp -d)
+[[ $work == /* ]] || work=$PWD/$work
 trap 'rm -rf "$work"' EXIT
 sed -e 's|/proc/1/cmdline|./argv|g' -e 's|/proc/cmdline|./kernel|g' \
     -e 's|/etc/agentenv/wait-for-systemd|./marker|g' \
@@ -511,10 +512,21 @@ check_target default.target '"systemd.unit=default.target"'
 check_target custom.target 'systemd.unit="rescue.target"' --unit=custom.target
 check_target rescue.target 'systemd.unit=missing.target'
 check_target rescue.target quiet --unit=missing.target
+check_target default.target 'systemd.unit=multi-user'
+check_target custom.target 'systemd.unit=custom.target systemd.unit=multi-user'
+check_target rescue.target quiet --unit=multi-user
+check_target rescue.target quiet --unit multi-user
+check_target multi-user.service quiet --unit=multi-user.service
 
 # A failed outcome query must abort the child before it examines dependencies.
 export mount_state=loaded
 printf '%s\0' "$exe" >argv
+# An invalid kernel override leaves the default target's cancelled mount visible.
+echo systemd.unit=multi-user >kernel
+result=0
+scenario=suffixless run_probe 2>error || result=$?
+test "$result" = 1
+grep -Fxq 'tmp.mount failed to become active' error
 echo quiet >kernel
 result=0
 run_probe || result=$?

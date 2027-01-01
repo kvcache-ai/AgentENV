@@ -37,6 +37,16 @@ set -f
 # A cancelled job may already be gone on the first poll. In that case
 # check whether the boot target actually pulls in the unit.
 boot_jobs=
+# PID 1 needs an explicit unit type. Letting systemctl infer .service
+# for a bare name could select an entirely unrelated boot graph.
+has_unit_suffix() {
+    case "$1" in
+        ?*.target|?*.service|?*.socket|?*.device|?*.mount|?*.automount|\
+        ?*.swap|?*.timer|?*.path|?*.slice|?*.scope) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 requested_at_boot() {
     case " $boot_jobs " in *" $1 "*) return 0 ;; esac
     target=default.target
@@ -58,7 +68,10 @@ requested_at_boot() {
     while IFS= read -r arg; do
         case "$arg" in
             --) break ;;
-            systemd.unit=?*) target=${arg#systemd.unit=} ;;
+            systemd.unit=?*)
+                # Invalid kernel overrides leave the previous choice intact.
+                candidate=${arg#systemd.unit=}
+                if has_unit_suffix "$candidate"; then target=$candidate; fi ;;
             emergency|-b) target=emergency.target ;;
             rescue|single|-s|s|S|1) target=rescue.target ;;
             # systemd's runlevel_to_target maps numbers directly, even
@@ -85,9 +98,12 @@ EOF_KERNEL
         case "$arg" in
             --) break ;;
             --unit) unit_arg=yes ;;
-            --unit=?*) target=${arg#--unit=} ;;
+            --unit=*) target=${arg#--unit=} ;;
         esac
     done </proc/1/cmdline
+    # In contrast, --unit is passed straight to the loader. Failure
+    # outside the initrd selects rescue.target.
+    has_unit_suffix "$target" || target=rescue.target
     # list-dependencies includes Requisite=, which only checks state.
     # Walk reverse start dependencies one level per query, deduplicating
     # cycles. Resolve aliases such as default.target to the canonical ID.
