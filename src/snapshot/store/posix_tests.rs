@@ -336,6 +336,7 @@ async fn store_snapshot_links_dense_exports_in_from_staging() {
         panic!("expected managed rootfs layer");
     };
     let staged = local_layers
+        .prepared
         .iter()
         .find(|upload| upload.digest() == layer.digest)
         .expect("dense export kept for publication");

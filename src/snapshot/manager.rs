@@ -12,10 +12,9 @@ use super::p2p::SnapshotP2pArtifact;
 use super::regctl::Regctl;
 use super::store;
 use super::{now_unix_ms, RepositoryRuntimeResolver, SnapshotListFilter};
-use crate::layer::PreparedLayerUpload;
 use crate::metadata::{NodePins, SnapshotPinner};
 use crate::p2p::P2pTransport;
-use crate::repository::{Repository, RepositoryError, SnapshotFile};
+use crate::repository::{LayerUploads, Repository, RepositoryError, SnapshotFile};
 use crate::snapshot::{
     LayerRef, SnapshotAlias, SnapshotConfig, SnapshotHandle, SnapshotId, SnapshotPlacement,
     SnapshotRecord, SnapshotRuntimeManifest, SnapshotSourceKind,
@@ -430,7 +429,7 @@ impl SnapshotManager {
     async fn publish_p2p_artifacts(
         &self,
         record: &SnapshotRecord,
-        local_layers: &[PreparedLayerUpload],
+        local_layers: &LayerUploads,
         manifest: &SnapshotRuntimeManifest,
     ) {
         let Some(transport) = self.p2p_transport.as_ref() else {
@@ -450,7 +449,7 @@ impl SnapshotManager {
 
         // Uploaded descriptors describe the committed bytes, including compressed
         // and dense-exported layers. Keep their files alive until P2P copies finish.
-        artifacts.extend(local_layers.iter().map(|layer| {
+        artifacts.extend(local_layers.prepared.iter().map(|layer| {
             SnapshotP2pArtifact::content_addressed_overlaybd_layer(
                 layer.path(),
                 layer.digest(),
@@ -511,8 +510,12 @@ impl SnapshotManager {
         }
 
         // An unchanged local layer may appear in both the uploads and image config.
+        // A cached export verifies the repository object, not the retained file.
+        let reused: HashSet<_> = local_layers.reused_paths().collect();
         let mut keys = HashSet::new();
-        artifacts.retain(|artifact| keys.insert(artifact.key.clone()));
+        artifacts.retain(|artifact| {
+            !reused.contains(artifact.source.as_path()) && keys.insert(artifact.key.clone())
+        });
 
         // Publish all artifacts concurrently, but don't fail if any individual artifact fails to publish.
         stream::iter(artifacts)
@@ -1511,6 +1514,55 @@ mod tests {
             .exists());
         assert!(runnable.manifest.runtime_manifest().vm_state_path.exists());
         server.close().await;
+    }
+
+    #[tokio::test]
+    async fn reused_disk_bytes_are_not_readvertised_to_peers() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let (server, mut manager) = test_manager(root.path()).await;
+        let p2p = Arc::new(MockTransport::default());
+        manager.p2p_transport = Some(p2p.clone());
+        let work = TempDir::new()?;
+        let (_, _, mut manifest) = write_mock_built_artifacts(work.path())?;
+        let file =
+            crate::repository::write_sealed_disk(&work.path().join("disk.commit"), 0xAB).await?;
+        let path = file.path.clone();
+        let key = crate::overlaybd::layer_key_from_uuid(&file.uuid);
+        manifest.rootfs.layers = vec![crate::layer::LayerSource::File(file)].into();
+        let config = SnapshotConfig::mock();
+        let repo = manager.repository();
+        let (first, _) =
+            store::store_snapshot(repo.as_ref(), &SnapshotId::generate(), &config, &manifest)
+                .await?;
+        let mut bytes = std::fs::read(&path)?;
+        bytes[4096] ^= 1;
+        let copy = work.path().join("copy.commit");
+        std::fs::write(&copy, bytes)?;
+        manifest.rootfs.layers.layers[0].relocate_file(copy.clone());
+        let id = SnapshotId::generate();
+        let (second, uploads) =
+            store::store_snapshot(repo.as_ref(), &id, &config, &manifest).await?;
+        assert_eq!(first.rootfs_layers, second.rootfs_layers);
+        assert_eq!(uploads.reused_paths().collect::<Vec<_>>(), [copy.as_path()]);
+        let record = SnapshotRecord::new(
+            id,
+            SnapshotPlacement::Distributed,
+            None,
+            config,
+            Some(second),
+            now_unix_ms(),
+        );
+        manager
+            .publish_p2p_artifacts(&record, &uploads, &manifest)
+            .await;
+        assert!(p2p.lookup(&key).await?.is_none());
+        let [LayerRef::Managed(layer)] = first.rootfs_layers.as_slice() else {
+            panic!("expected one managed disk layer");
+        };
+        let digest_key = layer_key_from_digest(&layer.digest);
+        assert!(p2p.lookup(&digest_key).await?.is_none());
+        server.close().await;
+        Ok(())
     }
 
     #[tokio::test]

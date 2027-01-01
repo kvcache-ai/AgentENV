@@ -49,13 +49,12 @@ pub fn map_meta_error(error: MetaError) -> RepositoryError {
     }
 }
 
-/// Runs a metadata commit that attaches managed layers. If GC reclaimed any
-/// referenced layers before the commit transaction ran, restores them from the
-/// local uploads and retries the commit once with the restored layer UUIDs.
-pub(crate) async fn commit_with_layer_restore<T, E, F, Fut>(
+/// If GC removed a layer before the metadata commit, restore it from a
+/// prepared file or a retained seal and retry the commit once.
+pub(crate) async fn commit_with_layer_restore<'a, T, E, F, Fut>(
     repository: &dyn crate::repository::Repository,
     layers: &[&agentenv_domain::ManagedLayerRef],
-    uploads: &[crate::layer::PreparedLayerUpload],
+    uploads: impl Into<crate::repository::LayerRecovery<'a>>,
     map_meta: impl Fn(MetaError) -> E,
     map_repo: impl Fn(RepositoryError) -> E,
     mut commit: F,
@@ -67,7 +66,9 @@ where
     match commit(Vec::new()).await {
         Ok(value) => Ok(value),
         Err(MetaError::MissingLayers { uuids }) => {
-            crate::repository::restore_missing_managed_layers(repository, layers, &uuids, uploads)
+            uploads
+                .into()
+                .restore(repository, layers, &uuids)
                 .await
                 .map_err(map_repo)?;
             commit(uuids).await.map_err(map_meta)

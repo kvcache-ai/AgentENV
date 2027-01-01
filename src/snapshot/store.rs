@@ -19,10 +19,10 @@ use super::{
     StartupRecording,
 };
 use crate::cfg::SnapshotImageStoragePolicy;
-use crate::layer::{ExternalLayer, LayerChain, LayerRef, LayerSource, PreparedLayerUpload};
+use crate::layer::{ExternalLayer, LayerChain, LayerRef, LayerSource};
 use crate::metadata::{commit_with_layer_restore, map_meta_error};
 use crate::repository::{
-    same_repo_blob_url, BlobBody, BlobKey, LayerRole, Repository, RepositoryError,
+    same_repo_blob_url, BlobBody, BlobKey, LayerRole, LayerUploads, Repository, RepositoryError,
     RepositoryLayerWriter, RepositoryResult, SnapshotFile,
 };
 
@@ -187,7 +187,7 @@ async fn commit_distributed(
     repository: &dyn Repository,
     owner: TeamId,
     record: SnapshotRecord,
-    uploads: &[PreparedLayerUpload],
+    uploads: &LayerUploads,
     promoting: bool,
 ) -> RepositoryResult<SnapshotRecord> {
     debug_assert!(record.manifest.is_some(), "published Distributed manifest");
@@ -316,7 +316,7 @@ pub(crate) async fn publish_snapshot(
     mut manifest: SnapshotRuntimeManifest,
     recording: Option<StartupRecording>,
     promoting: Option<&SnapshotEntry>,
-) -> RepositoryResult<(SnapshotRecord, Vec<PreparedLayerUpload>)> {
+) -> RepositoryResult<(SnapshotRecord, LayerUploads)> {
     config
         .validate()
         .map_err(|reason| RepositoryError::InvalidRequest { reason })?;
@@ -483,7 +483,7 @@ pub(crate) async fn store_snapshot<R>(
     id: &SnapshotId,
     config: &SnapshotConfig,
     manifest: &SnapshotRuntimeManifest,
-) -> RepositoryResult<(SnapshotManifest, Vec<PreparedLayerUpload>)>
+) -> RepositoryResult<(SnapshotManifest, LayerUploads)>
 where
     R: Repository + ?Sized,
 {
@@ -1037,44 +1037,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publication_reuploads_a_layer_collected_before_registration() -> anyhow::Result<()> {
-        use crate::layer::prepare_layer_file_upload;
-        use overlaybd::{
-            backend::local::LocalFile,
-            config::OverlaybdCompactOutput,
-            index_file::{create_file_rw, LayerInfo},
-            layer::LayerFile,
-            virtual_file::VirtualFile,
-        };
+    async fn publication_restores_prepared_memory_and_reused_disk_after_gc() -> anyhow::Result<()> {
+        use crate::repository::write_sealed_disk;
 
         let root = TempDir::new()?;
         let repo: Arc<dyn Repository> = Arc::new(PosixFsRepository::new(root.path().join("repo")));
         let (server, meta) = test_metadata(root.path(), Arc::clone(&repo)).await;
-        let source = root.path().join("captured.commit");
-        let info = LayerInfo::new(
-            Arc::new(LocalFile::new(&source)?),
-            Some(Arc::new(LocalFile::new(root.path().join("captured.idx"))?)),
-            4 * 1024 * 1024,
-        );
-        let rw = create_file_rw(info).await?;
-        rw.write_at(0, &[0xAB; 4096]).await?;
-        rw.close_seal().await?;
-        let bytes = std::fs::read(&source)?;
-        let (prepared, uuid) = prepare_layer_file_upload(
-            LayerFile::from_path(source.clone(), None).await?,
-            OverlaybdCompactOutput::Raw,
-            || Ok(tempfile::NamedTempFile::new()?),
-        )
-        .await?;
-        let digest = prepared.digest().to_owned();
+        let disk = write_sealed_disk(&root.path().join("disk.commit"), 0xAB).await?;
+        let memory = write_sealed_disk(&root.path().join("memory.commit"), 0xCD).await?;
+        let disk = LayerChain::from(vec![LayerSource::File(disk)]);
+        let memory = LayerChain::from(vec![LayerSource::File(memory)]);
+        let mut first = RepositoryLayerWriter::new(repo.as_ref());
+        first.store_disk_chain(&disk, LayerRole::Rootfs).await?;
+        drop(first);
+
+        let mut writer = RepositoryLayerWriter::new(repo.as_ref());
         let manifest = SnapshotManifest {
-            memory_layers: vec![ManagedLayerRef {
-                digest: digest.clone(),
-                size: prepared.size(),
-                uuid,
-            }],
+            rootfs_layers: writer.store_disk_chain(&disk, LayerRole::Rootfs).await?,
+            memory_layers: writer.store_memory_chain(&memory).await?,
             ..SnapshotManifest::default()
         };
+        let uploads = writer.into_local_layers();
+        assert_eq!(uploads.reused_paths().count(), 1);
+        assert_eq!(uploads.prepared.len(), 1);
+        let LayerRef::Managed(layer) = &manifest.rootfs_layers[0] else {
+            panic!("expected a managed disk layer");
+        };
+        let memory_key = BlobKey::Layer(manifest.memory_layers[0].digest.clone());
+        let memory_bytes = repo.read_blob(&memory_key).await?;
         let make_config = || SnapshotConfig {
             source: SnapshotSource::Sandbox {
                 source_sandbox_id: "source-sandbox".into(),
@@ -1082,8 +1072,8 @@ mod tests {
             },
             ..SnapshotConfig::mock()
         };
-        let key = BlobKey::Layer(digest.clone());
-        repo.put_blob(&key, BlobBody::File(&source)).await?;
+        let key = BlobKey::Layer(layer.digest.clone());
+        let bytes = repo.read_blob(&key).await?;
         let first_record = SnapshotRecord::new(
             SnapshotId::generate(),
             SnapshotPlacement::Distributed,
@@ -1098,14 +1088,15 @@ mod tests {
             repo.as_ref(),
             agentenv_domain::DEFAULT_TEAM_ID,
             first_record,
-            &[],
+            &LayerUploads::default(),
             false,
         )
         .await?;
         meta.retire_snapshot(Scope::DEFAULT_TEAM, first.id)
             .await
             .unwrap();
-        assert_eq!(meta.collect_garbage(64).await?.deleted_layers, 1);
+        assert_eq!(meta.collect_garbage(64).await?.deleted_layers, 2);
+        assert!(!repo.has_blob(&memory_key).await?);
         assert!(!repo.has_blob(&key).await?);
 
         let next_id = SnapshotId::generate();
@@ -1123,10 +1114,11 @@ mod tests {
             repo.as_ref(),
             agentenv_domain::DEFAULT_TEAM_ID,
             next_record,
-            &[prepared],
+            &uploads,
             false,
         )
         .await?;
+        assert_eq!(repo.read_blob(&memory_key).await?, memory_bytes);
         assert_eq!(repo.read_blob(&key).await?, bytes);
         assert!(get_snapshot(
             &meta,
