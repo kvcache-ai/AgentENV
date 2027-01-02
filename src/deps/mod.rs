@@ -519,16 +519,19 @@ where
 
     if let Some(recorded) = recorded_source {
         if cached_ext4 || cached_image {
-            match cached_origin.as_ref() {
+            let cached_oci = match cached_origin.as_ref() {
                 Some(ToolsDriveOrigin::Oci {
                     image_ref,
                     manifest_digest,
-                }) => {
-                    let cached = ToolsDriveSource {
-                        image_ref: image_ref.clone(),
-                        manifest_digest: manifest_digest.clone(),
-                    };
-                    verify_cached_tools_drive_source(version, Some(&cached), recorded)?;
+                }) => Some(ToolsDriveSource {
+                    image_ref: image_ref.clone(),
+                    manifest_digest: manifest_digest.clone(),
+                }),
+                _ => None,
+            };
+            match cached_origin.as_ref() {
+                Some(ToolsDriveOrigin::Oci { .. }) => {
+                    verify_cached_tools_drive_source(version, cached_oci.as_ref(), recorded)?;
                 }
                 Some(ToolsDriveOrigin::Local) => bail!(
                     "cached tools drive version '{version}' was imported from local tools.drive_path, but the snapshot records OCI source '{}'; refusing to reuse the local drive",
@@ -536,9 +539,14 @@ where
                 ),
                 None => {}
             }
+            let source = if recorded.manifest_digest.is_none() {
+                cached_oci.unwrap_or_else(|| recorded.clone())
+            } else {
+                recorded.clone()
+            };
             return Ok(PreparedToolsImage {
                 image_config_path: (!cached_ext4 && cached_image).then_some(image_path),
-                tools_drive_source: Some(recorded.clone()),
+                tools_drive_source: Some(source),
             });
         }
     } else {
@@ -591,7 +599,14 @@ where
     if let Some(recorded) = recorded_source {
         verify_resolved_tools_drive_source(version, recorded, &resolved.source)?;
     }
-    let source = resolved.source;
+    let resolved_source = resolved.source;
+    let source = match recorded_source {
+        Some(recorded) if recorded.manifest_digest.is_none() => ToolsDriveSource {
+            image_ref: recorded.image_ref.clone(),
+            manifest_digest: resolved_source.manifest_digest.clone(),
+        },
+        _ => resolved_source.clone(),
+    };
     if let Some(resolved_image) = resolved.overlaybd_config_path {
         let destination = image_path.clone();
         let drive_source = source.clone();
@@ -606,7 +621,14 @@ where
             tools_drive_source: Some(source),
         })
     } else {
-        ensure_legacy_tools_drive_from_source(config, version, &source, guard).await?;
+        ensure_legacy_tools_drive_from_source(
+            config,
+            version,
+            &resolved_source.image_ref,
+            &source,
+            guard,
+        )
+        .await?;
         Ok(PreparedToolsImage {
             image_config_path: None,
             tools_drive_source: Some(source),
@@ -837,22 +859,18 @@ async fn ensure_legacy_tools_drive(config: &AppConfig, version: &str) -> Result<
 async fn ensure_legacy_tools_drive_from_source(
     config: &AppConfig,
     version: &str,
+    download_ref: &str,
     source: &ToolsDriveSource,
     guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<()> {
     let config = config.clone();
     let version = version.to_string();
+    let download_ref = download_ref.to_string();
     let source = source.clone();
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let tools_path = config.resolved_tools_drive_path_for_version(&version)?;
-        download_legacy_tools_drive(
-            &config,
-            &tools_path,
-            &version,
-            &source.image_ref,
-            Some(&source),
-        )
+        download_legacy_tools_drive(&config, &tools_path, &version, &download_ref, Some(&source))
     })
     .await
     .context("join tools ext4 download")?
@@ -1898,6 +1916,50 @@ mod tests {
             prepared.image_config_path.as_deref(),
             Some(image_path.as_path())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn digestless_recorded_tag_reuses_cache_with_pinned_reference() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = AppConfig {
+            deps_path: temp.path().join("deps"),
+            ..AppConfig::default()
+        };
+        let recorded = ToolsDriveSource {
+            image_ref: "ghcr.io/example/tools:0.1.0".to_string(),
+            manifest_digest: None,
+        };
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let resolved_source = ToolsDriveSource {
+            image_ref: format!("ghcr.io/example/tools@{digest}"),
+            manifest_digest: Some(digest.clone()),
+        };
+        let expected_source = ToolsDriveSource {
+            image_ref: recorded.image_ref.clone(),
+            manifest_digest: Some(digest),
+        };
+        let fixture = write_tools_image_fixture(temp.path());
+        let resolved_for_closure = resolved_source.clone();
+        let prepared =
+            super::prepare_tools_image(&config, "0.1.0", Some(&recorded), move |_request| {
+                let fixture = fixture.clone();
+                let source = resolved_for_closure.clone();
+                async move {
+                    Ok::<_, anyhow::Error>(super::ResolvedToolsImage {
+                        overlaybd_config_path: Some(fixture),
+                        source,
+                    })
+                }
+            })
+            .await?;
+        assert_eq!(prepared.tools_drive_source, Some(expected_source.clone()));
+
+        let prepared_again =
+            super::prepare_tools_image(&config, "0.1.0", Some(&recorded), fail_tools_resolution)
+                .await?;
+        assert_eq!(prepared_again.tools_drive_source, Some(expected_source));
+        assert!(prepared_again.image_config_path.is_some());
         Ok(())
     }
 

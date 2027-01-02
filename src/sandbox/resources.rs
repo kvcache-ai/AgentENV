@@ -54,10 +54,12 @@ impl SandboxResources {
             return Ok(());
         }
         let config = ConfigManager::global_config();
-        let version = common.tools_drive_version.clone();
-        let recorded_source = common.tools_drive_source.clone();
-        let prepared =
-            crate::sandbox::resolve_tools_image(config, &version, recorded_source.as_ref()).await?;
+        let prepared = crate::sandbox::resolve_tools_image(
+            config,
+            &common.tools_drive_version,
+            common.tools_drive_source.as_ref(),
+        )
+        .await?;
         if let Some(source) = prepared.tools_drive_source {
             common.tools_drive_source = Some(source);
         }

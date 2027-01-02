@@ -172,13 +172,30 @@ impl ImageResolver {
         ))
     }
 
-    pub(crate) async fn resolve_tools(mut self, image_ref: &str) -> ImageResult<ResolvedTools> {
+    pub(crate) async fn resolve_tools(self, image_ref: &str) -> ImageResult<ResolvedTools> {
+        self.resolve_tools_with_expected_digest(image_ref, None)
+            .await
+    }
+
+    async fn resolve_tools_with_expected_digest(
+        mut self,
+        image_ref: &str,
+        expected_manifest_digest: Option<&str>,
+    ) -> ImageResult<ResolvedTools> {
         // Configured tools sources are system dependencies and stay independent
         // of the admission policy for user images. Recorded snapshot sources
         // are checked against that policy by `resolve_recorded_tools`.
         let arch = detect_arch()?;
         let mut fetched =
             oci_image::fetch_oci_manifest(&self.regctl_binary, image_ref, &arch, None).await?;
+        if let Some(expected) = expected_manifest_digest {
+            if fetched.manifest_digest.as_str() != expected {
+                return Err(ImageError::Other(anyhow!(
+                    "tools drive '{image_ref}' resolved to manifest digest {}, but the recorded manifest digest is {expected}",
+                    fetched.manifest_digest
+                )));
+            }
+        }
         let source = ToolsDriveSource {
             image_ref: fetched.selected_image_ref.clone(),
             manifest_digest: Some(fetched.manifest_digest.clone()),
@@ -242,9 +259,11 @@ impl ImageResolver {
         source: &ToolsDriveSource,
     ) -> ImageResult<ResolvedTools> {
         self.validate_recorded_tools_source(source)?;
-        let resolved = self.resolve_tools(&source.image_ref).await?;
-        verify_resolved_tools_source(source, &resolved.source).map_err(ImageError::Other)?;
-        Ok(resolved)
+        self.resolve_tools_with_expected_digest(
+            &source.image_ref,
+            source.manifest_digest.as_deref(),
+        )
+        .await
     }
 
     pub(crate) fn validate_recorded_tools_source(
@@ -760,26 +779,6 @@ fn validate_registry_auth_for_format(
         return Err(ImageError::UnsupportedImage {
             reason: "fromImageRegistry is not supported for OverlayBD images (including OverlayBD referrers); use a standard OCI image or omit fromImageRegistry and configure server-side registry credentials".into(),
         });
-    }
-    Ok(())
-}
-
-fn verify_resolved_tools_source(
-    recorded: &ToolsDriveSource,
-    resolved: &ToolsDriveSource,
-) -> Result<()> {
-    if let Some(expected) = recorded.manifest_digest.as_deref() {
-        match resolved.manifest_digest.as_deref() {
-            Some(actual) if actual == expected => {}
-            Some(actual) => bail!(
-                "tools drive '{}' resolved to manifest digest {actual}, but the recorded manifest digest is {expected}",
-                recorded.image_ref
-            ),
-            None => bail!(
-                "tools drive '{}' resolved without a manifest digest; cannot verify recorded manifest digest {expected}",
-                recorded.image_ref
-            ),
-        }
     }
     Ok(())
 }
@@ -1751,6 +1750,42 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn recorded_tools_digest_mismatch_stops_before_config_fetch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let log = temp.path().join("regctl.log");
+        let script = temp.path().join("fake-regctl");
+        let manifest = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":2},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","size":3}]}"#;
+        let script_body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s' '{}'\n",
+            log.display(),
+            manifest
+        );
+        std::fs::write(&script, script_body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut resolver = test_resolver_with_search(&temp, vec![]);
+        resolver.regctl_binary = script;
+        let source = agentenv_domain::ToolsDriveSource {
+            image_ref: "ghcr.io/example/tools:0.1.0".into(),
+            manifest_digest: Some(format!("sha256:{}", "0".repeat(64))),
+        };
+
+        let error = resolver
+            .resolve_recorded_tools(&source)
+            .await
+            .expect_err("moved tag must fail before config or layer fetch");
+        assert!(
+            error.to_string().contains("recorded manifest digest"),
+            "{error}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("manifest get"), "{calls}");
+        assert!(!calls.contains("blob get"), "{calls}");
     }
 
     #[tokio::test]
