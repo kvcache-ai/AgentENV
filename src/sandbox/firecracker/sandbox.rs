@@ -862,12 +862,14 @@ impl FirecrackerSandbox {
     }
 
     async fn prepare_tools_drive(&mut self) -> Result<()> {
-        let common = match &mut self.launch {
-            LaunchMode::Fresh(config) => &mut config.common,
-            LaunchMode::Snapshot(config) | LaunchMode::Paused(config) => &mut config.common,
+        let (common, mode) = match &mut self.launch {
+            LaunchMode::Fresh(config) => (&mut config.common, crate::deps::ToolsDriveMode::Fresh),
+            LaunchMode::Snapshot(config) | LaunchMode::Paused(config) => {
+                (&mut config.common, crate::deps::ToolsDriveMode::Restore)
+            }
         };
         self.resources
-            .prepare_tools_drive(&mut common.sandbox)
+            .prepare_tools_drive(&mut common.sandbox, mode)
             .await
     }
 

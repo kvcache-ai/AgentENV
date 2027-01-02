@@ -459,6 +459,12 @@ impl ToolsDriveOrigin {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolsDriveMode {
+    Fresh,
+    Restore,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedToolsImage {
     pub(crate) image_config_path: Option<PathBuf>,
@@ -482,10 +488,32 @@ pub(crate) struct ResolvedToolsImage {
 /// A source recorded in a snapshot or paused sandbox takes precedence over this
 /// host's configured source template. Version directories written by older
 /// builds have no source metadata and keep their legacy version-only reuse.
+#[cfg(test)]
 pub(crate) async fn prepare_tools_image<F, Fut>(
     config: &AppConfig,
     version: &str,
     recorded_source: Option<&ToolsDriveSource>,
+    resolve: F,
+) -> Result<PreparedToolsImage>
+where
+    F: FnOnce(ToolsImageRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<ResolvedToolsImage>>,
+{
+    prepare_tools_image_with_mode(
+        config,
+        version,
+        recorded_source,
+        ToolsDriveMode::Fresh,
+        resolve,
+    )
+    .await
+}
+
+pub(crate) async fn prepare_tools_image_with_mode<F, Fut>(
+    config: &AppConfig,
+    version: &str,
+    recorded_source: Option<&ToolsDriveSource>,
+    mode: ToolsDriveMode,
     resolve: F,
 ) -> Result<PreparedToolsImage>
 where
@@ -535,7 +563,9 @@ where
         }
     };
 
-    let fresh_mismatch = recorded_source.is_none()
+    let restoring = mode == ToolsDriveMode::Restore;
+    let fresh_mismatch = !restoring
+        && recorded_source.is_none()
         && (cached_ext4 || cached_image)
         && match cached_origin.as_ref() {
             Some(ToolsDriveOrigin::Oci { image_ref, .. }) => image_ref != &request.image_ref,
@@ -576,7 +606,10 @@ where
             });
         }
     } else {
-        if version == config.resolved_tools_version() && config.tools.drive_path.is_some() {
+        if !restoring
+            && version == config.resolved_tools_version()
+            && config.tools.drive_path.is_some()
+        {
             let config = config.clone();
             let version = version.to_string();
             tokio::task::spawn_blocking(move || {
@@ -591,8 +624,12 @@ where
             });
         }
         let cache_matches_configured = match cached_origin.as_ref() {
-            Some(ToolsDriveOrigin::Oci { image_ref, .. }) => image_ref == &request.image_ref,
-            Some(ToolsDriveOrigin::Local) => version != config.resolved_tools_version(),
+            Some(ToolsDriveOrigin::Oci { image_ref, .. }) => {
+                restoring || image_ref == &request.image_ref
+            }
+            Some(ToolsDriveOrigin::Local) => {
+                restoring || version != config.resolved_tools_version()
+            }
             None => true,
         };
         if cache_matches_configured {
@@ -972,7 +1009,9 @@ fn install_explicit_tools_drive(source: &Path, destination: &Path, version: &str
     }
     if destination.exists() {
         verify_installed_tools_drive(source, destination, version)?;
-        write_tools_drive_origin(parent, &ToolsDriveOrigin::Local)?;
+        if read_tools_drive_origin(parent)?.is_none() {
+            write_tools_drive_origin(parent, &ToolsDriveOrigin::Local)?;
+        }
         return Ok(());
     }
 
@@ -2297,8 +2336,53 @@ mod tests {
         config.tools.version = Some("0.2.0".to_string());
         config.tools.drive_path = None;
         config.tools.url = Some("ghcr.io/registry-v2/tools:{version}".to_string());
-        let restored =
+        let restored = super::prepare_tools_image_with_mode(
+            &config,
+            "0.1.0",
+            None,
+            super::ToolsDriveMode::Restore,
+            fail_tools_resolution,
+        )
+        .await?;
+        assert!(restored.tools_drive_source.is_none());
+        assert!(restored.image_config_path.is_none());
+        assert_eq!(std::fs::read(&tools_path)?, b"local tools");
+        assert_eq!(
+            super::read_tools_drive_origin(&tools_dir)?,
+            Some(super::ToolsDriveOrigin::Local)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn source_less_restore_keeps_local_drive_when_override_is_removed() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let local_tools = temp.path().join("local-tools.ext4");
+        std::fs::write(&local_tools, b"local tools")?;
+        let mut config = AppConfig {
+            deps_path: temp.path().join("deps"),
+            ..AppConfig::default()
+        };
+        config.tools.drive_path = Some(local_tools);
+        config.tools.version = Some("0.1.0".to_string());
+        let prepared =
             super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution).await?;
+        assert!(prepared.tools_drive_source.is_none());
+        let tools_path = config.resolved_tools_drive_path_for_version("0.1.0")?;
+        let tools_dir = tools_path.parent().expect("tools directory").to_path_buf();
+        assert!(tools_path.is_file());
+
+        config.tools.drive_path = None;
+        config.tools.url = Some("ghcr.io/registry-b/tools:{version}".to_string());
+        let restored = super::prepare_tools_image_with_mode(
+            &config,
+            "0.1.0",
+            None,
+            super::ToolsDriveMode::Restore,
+            fail_tools_resolution,
+        )
+        .await?;
         assert!(restored.tools_drive_source.is_none());
         assert!(restored.image_config_path.is_none());
         assert_eq!(std::fs::read(&tools_path)?, b"local tools");
@@ -2494,7 +2578,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_drive_path_verifies_existing_cached_ext4_before_clearing_provenance(
+    async fn local_drive_path_verifies_existing_cached_ext4_and_preserves_matching_provenance(
     ) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let local_tools = temp.path().join("local-tools.ext4");
@@ -2518,7 +2602,7 @@ mod tests {
         assert!(format!("{error:#}").contains("conflicts"), "{error:#}");
         assert_eq!(
             super::read_tools_drive_source(&tools_dir)?,
-            Some(cached_source)
+            Some(cached_source.clone())
         );
 
         std::fs::write(&local_tools, b"registry tools")?;
@@ -2527,9 +2611,19 @@ mod tests {
         assert!(prepared.tools_drive_source.is_none());
         assert!(prepared.image_config_path.is_none());
         assert_eq!(
-            super::read_tools_drive_origin(&tools_dir)?,
-            Some(super::ToolsDriveOrigin::Local)
+            super::read_tools_drive_source(&tools_dir)?,
+            Some(cached_source.clone())
         );
+        let restored = super::prepare_tools_image_with_mode(
+            &config,
+            "0.1.0",
+            Some(&cached_source),
+            super::ToolsDriveMode::Restore,
+            fail_tools_resolution,
+        )
+        .await?;
+        assert_eq!(restored.tools_drive_source, Some(cached_source));
+        assert!(restored.image_config_path.is_none());
         Ok(())
     }
 

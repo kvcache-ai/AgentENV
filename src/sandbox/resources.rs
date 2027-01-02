@@ -49,6 +49,7 @@ impl SandboxResources {
     pub(crate) async fn prepare_tools_drive(
         &mut self,
         common: &mut SandboxCommonConfig,
+        mode: crate::deps::ToolsDriveMode,
     ) -> Result<()> {
         if self.tools_ublk_device.is_some() {
             return Ok(());
@@ -58,6 +59,7 @@ impl SandboxResources {
             config,
             &common.tools_drive_version,
             common.tools_drive_source.as_ref(),
+            mode,
         )
         .await?;
         if let Some(source) = prepared.tools_drive_source {

@@ -10,21 +10,28 @@ pub(crate) async fn resolve_tools_image(
     config: &AppConfig,
     version: &str,
     recorded_source: Option<&ToolsDriveSource>,
+    mode: crate::deps::ToolsDriveMode,
 ) -> Result<crate::deps::PreparedToolsImage> {
     if let Some(source) = recorded_source {
         ImageResolver::new(config).validate_recorded_tools_source(source)?;
     }
-    crate::deps::prepare_tools_image(config, version, recorded_source, |request| async move {
-        let resolver = ImageResolver::new(config);
-        let resolved = match request.recorded_source.as_ref() {
-            Some(source) => resolver.resolve_recorded_tools(source).await?,
-            None => resolver.resolve_tools(&request.image_ref).await?,
-        };
-        Ok(crate::deps::ResolvedToolsImage {
-            overlaybd_config_path: resolved.image.map(|image| image.overlaybd_config_path),
-            source: resolved.source,
-        })
-    })
+    crate::deps::prepare_tools_image_with_mode(
+        config,
+        version,
+        recorded_source,
+        mode,
+        |request| async move {
+            let resolver = ImageResolver::new(config);
+            let resolved = match request.recorded_source.as_ref() {
+                Some(source) => resolver.resolve_recorded_tools(source).await?,
+                None => resolver.resolve_tools(&request.image_ref).await?,
+            };
+            Ok(crate::deps::ResolvedToolsImage {
+                overlaybd_config_path: resolved.image.map(|image| image.overlaybd_config_path),
+                source: resolved.source,
+            })
+        },
+    )
     .await
 }
 
@@ -52,9 +59,14 @@ mod tests {
             manifest_digest: Some("sha256:abc".to_string()),
         };
 
-        let error = resolve_tools_image(&config, "0.1.0", Some(&source))
-            .await
-            .expect_err("disallowed recorded source must fail before cache lookup");
+        let error = resolve_tools_image(
+            &config,
+            "0.1.0",
+            Some(&source),
+            crate::deps::ToolsDriveMode::Restore,
+        )
+        .await
+        .expect_err("disallowed recorded source must fail before cache lookup");
         assert!(error.to_string().contains("allowed registr"), "{error:#}");
     }
 }

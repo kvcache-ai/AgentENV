@@ -270,8 +270,14 @@ impl QemuSandbox {
     pub(crate) async fn start_nowait(&mut self) -> Result<()> {
         // Windows guests run their own disk without the tools drive.
         if self.launch.guest_os() == GuestOs::Linux {
+            let mode = match &self.launch {
+                LaunchMode::Fresh(_) => crate::deps::ToolsDriveMode::Fresh,
+                LaunchMode::Snapshot(_) | LaunchMode::Paused(_) => {
+                    crate::deps::ToolsDriveMode::Restore
+                }
+            };
             let common = self.launch.common_mut();
-            self.resources.prepare_tools_drive(common).await?;
+            self.resources.prepare_tools_drive(common, mode).await?;
         }
         let config = self.launch.runtime_config()?;
         config.validate(ConfigManager::global_config())?;
