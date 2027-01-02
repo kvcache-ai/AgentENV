@@ -9,7 +9,7 @@ use object_store_operator::{
     credential_source_from_fields, CredentialFields, CredentialSource, CredentialSourceOptions,
 };
 use overlaybd::config::DownloadConfig;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info};
 
@@ -426,6 +426,39 @@ fn ensure_tools(config: &AppConfig) -> Result<()> {
 
 const TOOLS_DRIVE_SOURCE_FILE: &str = "tools_drive_source.json";
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ToolsDriveOrigin {
+    Oci {
+        image_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_digest: Option<String>,
+    },
+    Local,
+}
+
+impl ToolsDriveOrigin {
+    fn from_source(source: ToolsDriveSource) -> Self {
+        Self::Oci {
+            image_ref: source.image_ref,
+            manifest_digest: source.manifest_digest,
+        }
+    }
+
+    fn into_source(self) -> Option<ToolsDriveSource> {
+        match self {
+            Self::Oci {
+                image_ref,
+                manifest_digest,
+            } => Some(ToolsDriveSource {
+                image_ref,
+                manifest_digest,
+            }),
+            Self::Local => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedToolsImage {
     pub(crate) image_config_path: Option<PathBuf>,
@@ -474,9 +507,9 @@ where
     let tools_dir_owned = tools_dir.to_path_buf();
     let tools_path_owned = tools_path.clone();
     let image_path_owned = image_path.clone();
-    let (cached_source, cached_ext4, cached_image) = tokio::task::spawn_blocking(move || {
+    let (cached_origin, cached_ext4, cached_image) = tokio::task::spawn_blocking(move || {
         Ok::<_, anyhow::Error>((
-            read_tools_drive_source(&tools_dir_owned)?,
+            read_tools_drive_origin(&tools_dir_owned)?,
             file_exists_nonempty(&tools_path_owned),
             file_exists_nonempty(&image_path_owned),
         ))
@@ -486,7 +519,23 @@ where
 
     if let Some(recorded) = recorded_source {
         if cached_ext4 || cached_image {
-            verify_cached_tools_drive_source(version, cached_source.as_ref(), recorded)?;
+            match cached_origin.as_ref() {
+                Some(ToolsDriveOrigin::Oci {
+                    image_ref,
+                    manifest_digest,
+                }) => {
+                    let cached = ToolsDriveSource {
+                        image_ref: image_ref.clone(),
+                        manifest_digest: manifest_digest.clone(),
+                    };
+                    verify_cached_tools_drive_source(version, Some(&cached), recorded)?;
+                }
+                Some(ToolsDriveOrigin::Local) => bail!(
+                    "cached tools drive version '{version}' was imported from local tools.drive_path, but the snapshot records OCI source '{}'; refusing to reuse the local drive",
+                    recorded.image_ref
+                ),
+                None => {}
+            }
             return Ok(PreparedToolsImage {
                 image_config_path: (!cached_ext4 && cached_image).then_some(image_path),
                 tools_drive_source: Some(recorded.clone()),
@@ -510,13 +559,13 @@ where
         if cached_ext4 {
             return Ok(PreparedToolsImage {
                 image_config_path: None,
-                tools_drive_source: cached_source,
+                tools_drive_source: cached_origin.and_then(ToolsDriveOrigin::into_source),
             });
         }
         if cached_image {
             return Ok(PreparedToolsImage {
                 image_config_path: Some(image_path),
-                tools_drive_source: cached_source,
+                tools_drive_source: cached_origin.and_then(ToolsDriveOrigin::into_source),
             });
         }
     }
@@ -579,32 +628,41 @@ fn clear_tools_drive_source(tools_dir: &Path) -> Result<()> {
     }
 }
 
-fn read_tools_drive_source(tools_dir: &Path) -> Result<Option<ToolsDriveSource>> {
+fn read_tools_drive_origin(tools_dir: &Path) -> Result<Option<ToolsDriveOrigin>> {
     let path = tools_drive_source_path(tools_dir);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("read tools drive source {}", path.display()))
+                .with_context(|| format!("read tools drive origin {}", path.display()))
         }
     };
     serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse tools drive source {}", path.display()))
+        .with_context(|| format!("parse tools drive origin {}", path.display()))
         .map(Some)
 }
 
-fn write_tools_drive_source(tools_dir: &Path, source: &ToolsDriveSource) -> Result<()> {
+#[cfg(test)]
+fn read_tools_drive_source(tools_dir: &Path) -> Result<Option<ToolsDriveSource>> {
+    Ok(read_tools_drive_origin(tools_dir)?.and_then(ToolsDriveOrigin::into_source))
+}
+
+fn write_tools_drive_origin(tools_dir: &Path, origin: &ToolsDriveOrigin) -> Result<()> {
     std::fs::create_dir_all(tools_dir)
         .with_context(|| format!("create tools drive directory {}", tools_dir.display()))?;
     let path = tools_drive_source_path(tools_dir);
-    let temp = tempfile::NamedTempFile::new_in(tools_dir).context("stage tools drive source")?;
-    serde_json::to_writer_pretty(temp.as_file(), source)
-        .with_context(|| format!("serialize tools drive source for {}", path.display()))?;
+    let temp = tempfile::NamedTempFile::new_in(tools_dir).context("stage tools drive origin")?;
+    serde_json::to_writer_pretty(temp.as_file(), origin)
+        .with_context(|| format!("serialize tools drive origin for {}", path.display()))?;
     set_file_mode(temp.path(), 0o644)?;
     temp.persist(&path)
-        .with_context(|| format!("publish tools drive source {}", path.display()))?;
+        .with_context(|| format!("publish tools drive origin {}", path.display()))?;
     Ok(())
+}
+
+fn write_tools_drive_source(tools_dir: &Path, source: &ToolsDriveSource) -> Result<()> {
+    write_tools_drive_origin(tools_dir, &ToolsDriveOrigin::from_source(source.clone()))
 }
 
 fn verify_cached_tools_drive_source(
@@ -804,9 +862,10 @@ fn install_explicit_tools_drive(source: &Path, destination: &Path, version: &str
     validate_explicit_file("tools.drive_path", source, false)?;
     if destination.exists() {
         verify_installed_tools_drive(source, destination, version)?;
-        if let Some(parent) = destination.parent() {
-            clear_tools_drive_source(parent)?;
-        }
+        let parent = destination
+            .parent()
+            .context("resolved tools drive path has no parent")?;
+        write_tools_drive_origin(parent, &ToolsDriveOrigin::Local)?;
         return Ok(());
     }
 
@@ -824,7 +883,7 @@ fn install_explicit_tools_drive(source: &Path, destination: &Path, version: &str
         )
     })?;
     set_file_mode(temp.path(), 0o644)?;
-    clear_tools_drive_source(parent)?;
+    write_tools_drive_origin(parent, &ToolsDriveOrigin::Local)?;
     match temp.persist_noclobber(destination) {
         Ok(_) => {
             info!(version, path = %destination.display(), "installed local tools drive");
@@ -1874,7 +1933,7 @@ mod tests {
             .await
             .expect_err("sidecar publish failure must fail");
         assert!(
-            format!("{error:#}").contains("publish tools drive source"),
+            format!("{error:#}").contains("publish tools drive origin"),
             "{error:#}"
         );
         let image_path = tools_path.with_file_name("image.json");
@@ -1938,7 +1997,51 @@ mod tests {
             super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution).await?;
         assert!(prepared.tools_drive_source.is_none());
         assert!(prepared.image_config_path.is_none());
-        assert!(super::read_tools_drive_source(&tools_dir)?.is_none());
+        assert_eq!(
+            super::read_tools_drive_origin(&tools_dir)?,
+            Some(super::ToolsDriveOrigin::Local)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorded_oci_request_rejects_local_origin_cache() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local_tools = temp.path().join("local-tools.ext4");
+        std::fs::write(&local_tools, b"local tools")?;
+        let mut config = AppConfig {
+            deps_path: temp.path().join("deps"),
+            ..AppConfig::default()
+        };
+        config.tools.drive_path = Some(local_tools);
+        config.tools.version = Some("0.1.0".to_string());
+        let prepared =
+            super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution).await?;
+        assert!(prepared.tools_drive_source.is_none());
+        let tools_dir = config
+            .resolved_tools_drive_path_for_version("0.1.0")?
+            .parent()
+            .expect("tools directory")
+            .to_path_buf();
+        assert_eq!(
+            super::read_tools_drive_origin(&tools_dir)?,
+            Some(super::ToolsDriveOrigin::Local)
+        );
+
+        config.tools.drive_path = None;
+        let recorded = fake_tools_source('a');
+        let error =
+            super::prepare_tools_image(&config, "0.1.0", Some(&recorded), fail_tools_resolution)
+                .await
+                .expect_err("recorded OCI source must not accept a local tools drive cache");
+        assert!(
+            format!("{error:#}").contains("local tools.drive_path"),
+            "{error:#}"
+        );
+        assert_eq!(
+            super::read_tools_drive_origin(&tools_dir)?,
+            Some(super::ToolsDriveOrigin::Local)
+        );
         Ok(())
     }
 
@@ -2051,7 +2154,10 @@ mod tests {
 
         assert!(prepared.tools_drive_source.is_none());
         assert!(prepared.image_config_path.is_none());
-        assert!(super::read_tools_drive_source(&tools_dir)?.is_none());
+        assert_eq!(
+            super::read_tools_drive_origin(&tools_dir)?,
+            Some(super::ToolsDriveOrigin::Local)
+        );
         assert_eq!(
             std::fs::read(config.resolved_tools_drive_path()?)?,
             b"local tools"
