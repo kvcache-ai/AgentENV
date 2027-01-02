@@ -530,7 +530,7 @@ where
     let lock = PREPARATIONS.entry(tools_path.clone()).or_default().clone();
     // Own the guard and move it into the blocking installation so cancelling
     // this future cannot release the lock while a download or publish runs.
-    let mut guard = lock.lock_owned().await;
+    let guard = lock.lock_owned().await;
     let image_path = tools_path.with_file_name("image.json");
     let tools_dir_owned = tools_dir.to_path_buf();
     let tools_path_owned = tools_path.clone();
@@ -569,8 +569,7 @@ where
         && (cached_ext4 || cached_image)
         && match cached_origin.as_ref() {
             Some(ToolsDriveOrigin::Oci { image_ref, .. }) => image_ref != &request.image_ref,
-            Some(ToolsDriveOrigin::Local) => version == config.resolved_tools_version(),
-            None => false,
+            Some(ToolsDriveOrigin::Local) | None => false,
         };
 
     if let Some(recorded) = recorded_source {
@@ -606,7 +605,7 @@ where
             });
         }
     } else {
-        if !restoring
+        if (!restoring || (!cached_ext4 && !cached_image))
             && version == config.resolved_tools_version()
             && config.tools.drive_path.is_some()
         {
@@ -622,6 +621,16 @@ where
                 image_config_path: None,
                 tools_drive_source: None,
             });
+        }
+        if !restoring
+            && (cached_ext4 || cached_image)
+            && matches!(cached_origin, Some(ToolsDriveOrigin::Local))
+            && version == config.resolved_tools_version()
+        {
+            bail!(
+                "cached tools drive version '{version}' was imported from local tools.drive_path, but this fresh launch is configured for OCI source '{}'; versions are immutable; use a different tools.version or remove the cached local drive",
+                request.image_ref
+            );
         }
         let cache_matches_configured = match cached_origin.as_ref() {
             Some(ToolsDriveOrigin::Oci { image_ref, .. }) => {
@@ -660,24 +669,7 @@ where
     };
     if fresh_mismatch {
         match cached_origin.as_ref() {
-            Some(ToolsDriveOrigin::Local) => {
-                // The configured source resolved successfully. Now invalidate
-                // the local cache while the owned guard stays with the blocking
-                // job, then publish the replacement as an empty-cache install.
-                let tools_path_owned = tools_path.clone();
-                let image_path_owned = image_path.clone();
-                let tools_dir_owned = tools_dir.to_path_buf();
-                guard = tokio::task::spawn_blocking(
-                    move || -> Result<tokio::sync::OwnedMutexGuard<()>> {
-                        remove_file_if_exists(&tools_path_owned)?;
-                        remove_file_if_exists(&image_path_owned)?;
-                        clear_tools_drive_source(&tools_dir_owned)?;
-                        Ok(guard)
-                    },
-                )
-                .await
-                .context("join tools cache invalidation")??;
-            }
+            Some(ToolsDriveOrigin::Local) => {}
             Some(ToolsDriveOrigin::Oci {
                 image_ref: cached_ref,
                 manifest_digest,
@@ -2197,8 +2189,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_launch_resolves_oci_after_local_drive_override_is_removed() -> anyhow::Result<()>
-    {
+    async fn fresh_launch_rejects_conflicting_oci_source_after_local_drive_override_is_removed(
+    ) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let local_tools = temp.path().join("local-tools.ext4");
         std::fs::write(&local_tools, b"local tools")?;
@@ -2217,49 +2209,40 @@ mod tests {
 
         config.tools.drive_path = None;
         config.tools.url = Some("ghcr.io/registry-b/tools:{version}".to_string());
-        let digest_b = format!("sha256:{}", "b".repeat(64));
-        let resolved_b = ToolsDriveSource {
-            image_ref: format!("ghcr.io/registry-b/tools@{digest_b}"),
-            manifest_digest: Some(digest_b.clone()),
-        };
-        let fixture_b = write_tools_image_fixture(temp.path());
-        let expected_ref = "ghcr.io/registry-b/tools:0.1.0".to_string();
-        let expected_ref_for_closure = expected_ref.clone();
-        let prepared = super::prepare_tools_image(&config, "0.1.0", None, move |request| {
-            let fixture = fixture_b.clone();
-            let source = resolved_b.clone();
-            async move {
-                assert_eq!(request.image_ref, expected_ref_for_closure);
-                Ok::<_, anyhow::Error>(super::ResolvedToolsImage {
-                    overlaybd_config_path: Some(fixture),
-                    source,
-                })
-            }
-        })
-        .await?;
-        assert_eq!(
-            prepared.tools_drive_source,
-            Some(ToolsDriveSource {
-                image_ref: expected_ref.clone(),
-                manifest_digest: Some(digest_b.clone()),
-            })
+        let error = super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution)
+            .await
+            .expect_err("switching an existing local drive cache to OCI must conflict");
+        assert!(
+            format!("{error:#}").contains("versions are immutable"),
+            "{error:#}"
         );
         assert!(
-            !tools_path.exists(),
-            "local ext4 must be invalidated when switching to a configured OCI source"
+            format!("{error:#}").contains("local tools.drive_path"),
+            "{error:#}"
         );
+        assert_eq!(std::fs::read(&tools_path)?, b"local tools");
+        assert!(!tools_path.with_file_name("image.json").exists());
         assert_eq!(
             super::read_tools_drive_origin(&tools_dir)?,
-            Some(super::ToolsDriveOrigin::Oci {
-                image_ref: expected_ref,
-                manifest_digest: Some(digest_b),
-            })
+            Some(super::ToolsDriveOrigin::Local)
         );
+
+        let restored = super::prepare_tools_image_with_mode(
+            &config,
+            "0.1.0",
+            None,
+            super::ToolsDriveMode::Restore,
+            fail_tools_resolution,
+        )
+        .await?;
+        assert!(restored.tools_drive_source.is_none());
+        assert!(restored.image_config_path.is_none());
+        assert_eq!(std::fs::read(&tools_path)?, b"local tools");
         Ok(())
     }
 
     #[tokio::test]
-    async fn failed_replacement_after_local_cache_invalidation_does_not_reuse_old_cache(
+    async fn source_less_restore_installs_configured_local_drive_on_empty_cache(
     ) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let local_tools = temp.path().join("local-tools.ext4");
@@ -2270,46 +2253,24 @@ mod tests {
         };
         config.tools.drive_path = Some(local_tools);
         config.tools.version = Some("0.1.0".to_string());
-        let prepared_local =
-            super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution).await?;
-        assert!(prepared_local.tools_drive_source.is_none());
         let tools_path = config.resolved_tools_drive_path_for_version("0.1.0")?;
         let tools_dir = tools_path.parent().expect("tools directory").to_path_buf();
-        let image_path = tools_path.with_file_name("image.json");
-        assert!(tools_path.is_file());
-
-        config.tools.drive_path = None;
-        config.tools.url = Some("ghcr.io/registry-b/tools:{version}".to_string());
-        let digest_b = format!("sha256:{}", "b".repeat(64));
-        let resolved_b = ToolsDriveSource {
-            image_ref: format!("ghcr.io/registry-b/tools@{digest_b}"),
-            manifest_digest: Some(digest_b),
-        };
-        let missing_image = temp.path().join("missing-image.json");
-        let error = super::prepare_tools_image(&config, "0.1.0", None, move |request| {
-            let source = resolved_b.clone();
-            let missing = missing_image.clone();
-            async move {
-                assert_eq!(request.image_ref, "ghcr.io/registry-b/tools:0.1.0");
-                Ok::<_, anyhow::Error>(super::ResolvedToolsImage {
-                    overlaybd_config_path: Some(missing),
-                    source,
-                })
-            }
-        })
-        .await
-        .expect_err("missing replacement image must fail after invalidating local cache");
-        assert!(!error.to_string().is_empty());
         assert!(!tools_path.exists());
-        assert!(!image_path.exists());
-        assert_eq!(super::read_tools_drive_origin(&tools_dir)?, None);
 
-        let retry = super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution)
-            .await
-            .expect_err("failed replacement must not leave an old cache hit");
-        assert!(
-            retry.to_string().contains("unexpected tools resolution"),
-            "{retry:#}"
+        let restored = super::prepare_tools_image_with_mode(
+            &config,
+            "0.1.0",
+            None,
+            super::ToolsDriveMode::Restore,
+            fail_tools_resolution,
+        )
+        .await?;
+        assert!(restored.tools_drive_source.is_none());
+        assert!(restored.image_config_path.is_none());
+        assert_eq!(std::fs::read(&tools_path)?, b"local tools");
+        assert_eq!(
+            super::read_tools_drive_origin(&tools_dir)?,
+            Some(super::ToolsDriveOrigin::Local)
         );
         Ok(())
     }
