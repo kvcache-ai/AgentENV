@@ -539,7 +539,7 @@ where
         && (cached_ext4 || cached_image)
         && match cached_origin.as_ref() {
             Some(ToolsDriveOrigin::Oci { image_ref, .. }) => image_ref != &request.image_ref,
-            Some(ToolsDriveOrigin::Local) => true,
+            Some(ToolsDriveOrigin::Local) => version == config.resolved_tools_version(),
             None => false,
         };
 
@@ -592,7 +592,7 @@ where
         }
         let cache_matches_configured = match cached_origin.as_ref() {
             Some(ToolsDriveOrigin::Oci { image_ref, .. }) => image_ref == &request.image_ref,
-            Some(ToolsDriveOrigin::Local) => false,
+            Some(ToolsDriveOrigin::Local) => version != config.resolved_tools_version(),
             None => true,
         };
         if cache_matches_configured {
@@ -959,18 +959,23 @@ async fn ensure_legacy_tools_drive_from_source(
 
 fn install_explicit_tools_drive(source: &Path, destination: &Path, version: &str) -> Result<()> {
     validate_explicit_file("tools.drive_path", source, false)?;
+    let parent = destination
+        .parent()
+        .context("resolved tools drive path has no parent")?;
+    if !destination.exists() && file_exists_nonempty(&destination.with_file_name("image.json")) {
+        if let Some(ToolsDriveOrigin::Oci { image_ref, .. }) = read_tools_drive_origin(parent)? {
+            bail!(
+                "cached tools drive version '{version}' is image-backed from OCI source '{image_ref}'; refusing to replace it with local tools.drive_path {}",
+                source.display()
+            );
+        }
+    }
     if destination.exists() {
         verify_installed_tools_drive(source, destination, version)?;
-        let parent = destination
-            .parent()
-            .context("resolved tools drive path has no parent")?;
         write_tools_drive_origin(parent, &ToolsDriveOrigin::Local)?;
         return Ok(());
     }
 
-    let parent = destination
-        .parent()
-        .context("resolved tools drive path has no parent")?;
     std::fs::create_dir_all(parent)?;
     let temp = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("create temporary tools drive in {}", parent.display()))?;
@@ -2266,6 +2271,82 @@ mod tests {
         assert!(
             retry.to_string().contains("unexpected tools resolution"),
             "{retry:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_local_drive_restore_keeps_cache_when_host_default_version_changes(
+    ) -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local_tools = temp.path().join("local-tools.ext4");
+        std::fs::write(&local_tools, b"local tools")?;
+        let mut config = AppConfig {
+            deps_path: temp.path().join("deps"),
+            ..AppConfig::default()
+        };
+        config.tools.drive_path = Some(local_tools);
+        config.tools.version = Some("0.1.0".to_string());
+        let prepared =
+            super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution).await?;
+        assert!(prepared.tools_drive_source.is_none());
+        let tools_path = config.resolved_tools_drive_path_for_version("0.1.0")?;
+        let tools_dir = tools_path.parent().expect("tools directory").to_path_buf();
+        assert!(tools_path.is_file());
+
+        config.tools.version = Some("0.2.0".to_string());
+        config.tools.drive_path = None;
+        config.tools.url = Some("ghcr.io/registry-v2/tools:{version}".to_string());
+        let restored =
+            super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution).await?;
+        assert!(restored.tools_drive_source.is_none());
+        assert!(restored.image_config_path.is_none());
+        assert_eq!(std::fs::read(&tools_path)?, b"local tools");
+        assert_eq!(
+            super::read_tools_drive_origin(&tools_dir)?,
+            Some(super::ToolsDriveOrigin::Local)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_drive_path_rejects_tracked_oci_image_cache_before_mutation() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let local_tools = temp.path().join("local-tools.ext4");
+        std::fs::write(&local_tools, b"local tools")?;
+        let mut config = AppConfig {
+            deps_path: temp.path().join("deps"),
+            ..AppConfig::default()
+        };
+        config.tools.drive_path = Some(local_tools);
+        config.tools.version = Some("0.1.0".to_string());
+        let tools_path = config.resolved_tools_drive_path_for_version("0.1.0")?;
+        let tools_dir = tools_path.parent().expect("tools directory").to_path_buf();
+        let image_path = tools_path.with_file_name("image.json");
+        std::fs::create_dir_all(&tools_dir)?;
+        std::fs::write(&image_path, b"oci image")?;
+        let digest_a = format!("sha256:{}", "a".repeat(64));
+        super::write_tools_drive_origin(
+            &tools_dir,
+            &super::ToolsDriveOrigin::Oci {
+                image_ref: "ghcr.io/registry-a/tools:0.1.0".to_string(),
+                manifest_digest: Some(digest_a.clone()),
+            },
+        )?;
+
+        let error = super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution)
+            .await
+            .expect_err("tracked OCI image cache must not be overwritten by local drive");
+        assert!(format!("{error:#}").contains("image-backed"), "{error:#}");
+        assert_eq!(std::fs::read(&image_path)?, b"oci image");
+        assert!(!tools_path.exists());
+        assert_eq!(
+            super::read_tools_drive_origin(&tools_dir)?,
+            Some(super::ToolsDriveOrigin::Oci {
+                image_ref: "ghcr.io/registry-a/tools:0.1.0".to_string(),
+                manifest_digest: Some(digest_a),
+            })
         );
         Ok(())
     }
