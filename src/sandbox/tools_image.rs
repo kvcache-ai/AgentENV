@@ -41,6 +41,12 @@ mod tests {
         };
         config.image.cache.root_dir = temp.path().join("image-cache");
         config.image.resolver.allowed_registries = Some(Vec::new());
+        let image = config
+            .resolved_tools_drive_path_for_version("0.1.0")
+            .expect("tools path")
+            .with_file_name("image.json");
+        std::fs::create_dir_all(image.parent().expect("tools directory")).expect("create cache");
+        std::fs::write(&image, b"{}").expect("cache tools image");
         let source = ToolsDriveSource {
             image_ref: "ghcr.io/example/tools@sha256:abc".to_string(),
             manifest_digest: Some("sha256:abc".to_string()),

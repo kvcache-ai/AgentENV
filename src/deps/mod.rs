@@ -467,7 +467,9 @@ where
         .parent()
         .context("resolved tools drive path has no parent")?;
     let lock = PREPARATIONS.entry(tools_path.clone()).or_default().clone();
-    let _guard = lock.lock().await;
+    // Own the guard and move it into the blocking installation so cancelling
+    // this future cannot release the lock while a download or publish runs.
+    let guard = lock.lock_owned().await;
     let image_path = tools_path.with_file_name("image.json");
     let cached_source = read_tools_drive_source(tools_dir)?;
     let cached_ext4 = file_exists_nonempty(&tools_path);
@@ -478,18 +480,32 @@ where
             verify_cached_tools_drive_source(version, cached_source.as_ref(), recorded)?;
             return Ok(PreparedToolsImage {
                 image_config_path: (!cached_ext4 && cached_image).then_some(image_path),
-                tools_drive_source: cached_source.or_else(|| Some(recorded.clone())),
+                tools_drive_source: Some(recorded.clone()),
             });
         }
     } else {
         if cached_ext4 {
+            if version == config.resolved_tools_version() && config.tools.drive_path.is_some() {
+                clear_tools_drive_source(tools_dir)?;
+                return Ok(PreparedToolsImage {
+                    image_config_path: None,
+                    tools_drive_source: None,
+                });
+            }
             return Ok(PreparedToolsImage {
                 image_config_path: None,
                 tools_drive_source: cached_source,
             });
         }
         if version == config.resolved_tools_version() && config.tools.drive_path.is_some() {
-            ensure_legacy_tools_drive(config, version).await?;
+            let config = config.clone();
+            let version = version.to_string();
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                ensure_tools_version(&config, bundled_manifest(), &version)
+            })
+            .await
+            .context("join tools ext4 download")??;
             return Ok(PreparedToolsImage {
                 image_config_path: None,
                 tools_drive_source: None,
@@ -529,6 +545,7 @@ where
         let destination = image_path.clone();
         let drive_source = source.clone();
         tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             install_tools_image_with_source(&resolved_image, &destination, &drive_source)
         })
         .await
@@ -538,7 +555,7 @@ where
             tools_drive_source: Some(source),
         })
     } else {
-        ensure_legacy_tools_drive_from_source(config, version, &source).await?;
+        ensure_legacy_tools_drive_from_source(config, version, &source, guard).await?;
         Ok(PreparedToolsImage {
             image_config_path: None,
             tools_drive_source: Some(source),
@@ -646,14 +663,14 @@ fn install_tools_image_with_source(
     destination: &Path,
     drive_source: &ToolsDriveSource,
 ) -> Result<()> {
-    install_tools_image(source, destination)?;
-    let parent = destination
-        .parent()
-        .context("tools image installation directory")?;
-    write_tools_drive_source(parent, drive_source)
+    install_tools_image_with_optional_source(source, destination, Some(drive_source))
 }
 
-fn install_tools_image(source: &Path, destination: &Path) -> Result<()> {
+fn install_tools_image_with_optional_source(
+    source: &Path,
+    destination: &Path,
+    drive_source: Option<&ToolsDriveSource>,
+) -> Result<()> {
     let mut image = overlaybd::config::load_image_config(source)?;
     // Always prefetch tools independently of user disks and memory.
     image.download_override = Some(DownloadConfig {
@@ -679,6 +696,12 @@ fn install_tools_image(source: &Path, destination: &Path) -> Result<()> {
             copy.persist(&installed).context("install tools layer")?;
         }
         layer.file = name;
+    }
+    // Publish provenance before the artifact becomes a cache hit, so a failed
+    // sidecar write cannot leave an untracked drive that a later retry accepts.
+    match drive_source {
+        Some(source) => write_tools_drive_source(parent, source)?,
+        None => clear_tools_drive_source(parent)?,
     }
     let temp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(temp.as_file(), &image)?;
@@ -709,7 +732,7 @@ fn ensure_tools_version(
     // tools image is platform-built and has `/tools.ext4` baked in by design.
     let tools_url_template = config.tools.url.as_deref().unwrap_or(&manifest.tools.url);
     let ghcr_image = resolve_url(tools_url_template, &[("version", version)]);
-    download_legacy_tools_drive(config, &tools_path, version, &ghcr_image)
+    download_legacy_tools_drive(config, &tools_path, version, &ghcr_image, None)
 }
 
 fn download_legacy_tools_drive(
@@ -717,6 +740,7 @@ fn download_legacy_tools_drive(
     tools_path: &Path,
     version: &str,
     image_ref: &str,
+    drive_source: Option<&ToolsDriveSource>,
 ) -> Result<()> {
     let tools_dir = tools_path
         .parent()
@@ -731,11 +755,17 @@ fn download_legacy_tools_drive(
         file_exists_nonempty(&staged_path),
         "tools drive version '{version}' is empty"
     );
+    // Publish provenance before renaming the file into place so a failed
+    // sidecar write leaves no cache hit behind.
+    match drive_source {
+        Some(source) => write_tools_drive_source(tools_dir, source)?,
+        None => clear_tools_drive_source(tools_dir)?,
+    }
     std::fs::rename(&staged_path, tools_path).context("publish downloaded tools drive")?;
-    clear_tools_drive_source(tools_dir)?;
     Ok(())
 }
 
+#[cfg(test)]
 async fn ensure_legacy_tools_drive(config: &AppConfig, version: &str) -> Result<()> {
     let config = config.clone();
     let version = version.to_string();
@@ -748,17 +778,21 @@ async fn ensure_legacy_tools_drive_from_source(
     config: &AppConfig,
     version: &str,
     source: &ToolsDriveSource,
+    guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<()> {
     let config = config.clone();
     let version = version.to_string();
     let source = source.clone();
     tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let tools_path = config.resolved_tools_drive_path_for_version(&version)?;
-        download_legacy_tools_drive(&config, &tools_path, &version, &source.image_ref)?;
-        let tools_dir = tools_path
-            .parent()
-            .context("resolved tools drive path has no parent")?;
-        write_tools_drive_source(tools_dir, &source)
+        download_legacy_tools_drive(
+            &config,
+            &tools_path,
+            &version,
+            &source.image_ref,
+            Some(&source),
+        )
     })
     .await
     .context("join tools ext4 download")?
@@ -788,16 +822,14 @@ fn install_explicit_tools_drive(source: &Path, destination: &Path, version: &str
         )
     })?;
     set_file_mode(temp.path(), 0o644)?;
+    clear_tools_drive_source(parent)?;
     match temp.persist_noclobber(destination) {
         Ok(_) => {
             info!(version, path = %destination.display(), "installed local tools drive");
-            clear_tools_drive_source(parent)?;
             Ok(())
         }
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_installed_tools_drive(source, destination, version)?;
-            clear_tools_drive_source(parent)?;
-            Ok(())
+            verify_installed_tools_drive(source, destination, version)
         }
         Err(error) => Err(error.error)
             .with_context(|| format!("install tools drive at {}", destination.display())),
@@ -1785,18 +1817,86 @@ mod tests {
         std::fs::create_dir_all(tools_dir)?;
         let image_path = tools_path.with_file_name("image.json");
         std::fs::write(&image_path, b"{}")?;
-        let source = fake_tools_source('c');
-        super::write_tools_drive_source(tools_dir, &source)?;
+        let cached = fake_tools_source('c');
+        let recorded = ToolsDriveSource {
+            image_ref: format!(
+                "ghcr.io/mirror/tools@{}",
+                cached.manifest_digest.as_deref().expect("digest")
+            ),
+            manifest_digest: cached.manifest_digest.clone(),
+        };
+        assert_ne!(cached.image_ref, recorded.image_ref);
+        super::write_tools_drive_source(tools_dir, &cached)?;
 
         let prepared =
-            super::prepare_tools_image(&config, "0.1.0", Some(&source), fail_tools_resolution)
+            super::prepare_tools_image(&config, "0.1.0", Some(&recorded), fail_tools_resolution)
                 .await?;
 
-        assert_eq!(prepared.tools_drive_source, Some(source));
+        assert_eq!(prepared.tools_drive_source, Some(recorded));
         assert_eq!(
             prepared.image_config_path.as_deref(),
             Some(image_path.as_path())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_source_publish_leaves_no_reusable_tools_cache() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = AppConfig {
+            deps_path: temp.path().join("deps"),
+            ..AppConfig::default()
+        };
+        let tools_path = config.resolved_tools_drive_path_for_version("0.1.0")?;
+        let tools_dir = tools_path.parent().expect("tools directory").to_path_buf();
+        std::fs::create_dir_all(&tools_dir)?;
+        let source_path = tools_dir.join("tools_drive_source.json");
+        std::fs::create_dir(&source_path)?;
+        let source_a = fake_tools_source('a');
+        let source_a_closure = source_a.clone();
+        let fixture_a = write_tools_image_fixture(temp.path());
+        let error =
+            super::prepare_tools_image(&config, "0.1.0", Some(&source_a), move |_request| {
+                let fixture = fixture_a.clone();
+                let source = source_a_closure.clone();
+                async move {
+                    Ok::<_, anyhow::Error>(super::ResolvedToolsImage {
+                        overlaybd_config_path: Some(fixture),
+                        source,
+                    })
+                }
+            })
+            .await
+            .expect_err("sidecar publish failure must fail");
+        assert!(
+            format!("{error:#}").contains("tools drive source"),
+            "{error:#}"
+        );
+        let image_path = tools_path.with_file_name("image.json");
+        assert!(
+            !image_path.exists(),
+            "image must not be published before provenance"
+        );
+
+        std::fs::remove_dir(&source_path)?;
+        let source_b = fake_tools_source('b');
+        let source_b_closure = source_b.clone();
+        let fixture_b = write_tools_image_fixture(temp.path());
+        let prepared =
+            super::prepare_tools_image(&config, "0.1.0", Some(&source_b), move |_request| {
+                let fixture = fixture_b.clone();
+                let source = source_b_closure.clone();
+                async move {
+                    Ok::<_, anyhow::Error>(super::ResolvedToolsImage {
+                        overlaybd_config_path: Some(fixture),
+                        source,
+                    })
+                }
+            })
+            .await?;
+        assert_eq!(prepared.tools_drive_source, Some(source_b.clone()));
+        assert!(image_path.is_file());
+        assert_eq!(super::read_tools_drive_source(&tools_dir)?, Some(source_b));
         Ok(())
     }
 
@@ -2036,7 +2136,7 @@ mod tests {
             }))?,
         )?;
         let installed = temp.path().join("tools/1.0.0/image.json");
-        super::install_tools_image(&source, &installed)?;
+        super::install_tools_image_with_optional_source(&source, &installed, None)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
