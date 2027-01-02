@@ -471,9 +471,18 @@ where
     // this future cannot release the lock while a download or publish runs.
     let guard = lock.lock_owned().await;
     let image_path = tools_path.with_file_name("image.json");
-    let cached_source = read_tools_drive_source(tools_dir)?;
-    let cached_ext4 = file_exists_nonempty(&tools_path);
-    let cached_image = file_exists_nonempty(&image_path);
+    let tools_dir_owned = tools_dir.to_path_buf();
+    let tools_path_owned = tools_path.clone();
+    let image_path_owned = image_path.clone();
+    let (cached_source, cached_ext4, cached_image) = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((
+            read_tools_drive_source(&tools_dir_owned)?,
+            file_exists_nonempty(&tools_path_owned),
+            file_exists_nonempty(&image_path_owned),
+        ))
+    })
+    .await
+    .context("join tools cache inspection")??;
 
     if let Some(recorded) = recorded_source {
         if cached_ext4 || cached_image {
@@ -484,19 +493,6 @@ where
             });
         }
     } else {
-        if cached_ext4 {
-            if version == config.resolved_tools_version() && config.tools.drive_path.is_some() {
-                clear_tools_drive_source(tools_dir)?;
-                return Ok(PreparedToolsImage {
-                    image_config_path: None,
-                    tools_drive_source: None,
-                });
-            }
-            return Ok(PreparedToolsImage {
-                image_config_path: None,
-                tools_drive_source: cached_source,
-            });
-        }
         if version == config.resolved_tools_version() && config.tools.drive_path.is_some() {
             let config = config.clone();
             let version = version.to_string();
@@ -509,6 +505,12 @@ where
             return Ok(PreparedToolsImage {
                 image_config_path: None,
                 tools_drive_source: None,
+            });
+        }
+        if cached_ext4 {
+            return Ok(PreparedToolsImage {
+                image_config_path: None,
+                tools_drive_source: cached_source,
             });
         }
         if cached_image {
@@ -1849,17 +1851,20 @@ mod tests {
         };
         let tools_path = config.resolved_tools_drive_path_for_version("0.1.0")?;
         let tools_dir = tools_path.parent().expect("tools directory").to_path_buf();
-        std::fs::create_dir_all(&tools_dir)?;
         let source_path = tools_dir.join("tools_drive_source.json");
-        std::fs::create_dir(&source_path)?;
         let source_a = fake_tools_source('a');
         let source_a_closure = source_a.clone();
         let fixture_a = write_tools_image_fixture(temp.path());
+        let source_path_for_closure = source_path.clone();
         let error =
             super::prepare_tools_image(&config, "0.1.0", Some(&source_a), move |_request| {
                 let fixture = fixture_a.clone();
                 let source = source_a_closure.clone();
+                let source_path = source_path_for_closure.clone();
                 async move {
+                    std::fs::create_dir_all(source_path.parent().expect("tools directory"))
+                        .expect("create tools directory");
+                    std::fs::create_dir(&source_path).expect("block sidecar publication");
                     Ok::<_, anyhow::Error>(super::ResolvedToolsImage {
                         overlaybd_config_path: Some(fixture),
                         source,
@@ -1869,7 +1874,7 @@ mod tests {
             .await
             .expect_err("sidecar publish failure must fail");
         assert!(
-            format!("{error:#}").contains("tools drive source"),
+            format!("{error:#}").contains("publish tools drive source"),
             "{error:#}"
         );
         let image_path = tools_path.with_file_name("image.json");
@@ -1897,6 +1902,43 @@ mod tests {
         assert_eq!(prepared.tools_drive_source, Some(source_b.clone()));
         assert!(image_path.is_file());
         assert_eq!(super::read_tools_drive_source(&tools_dir)?, Some(source_b));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_drive_path_verifies_existing_cached_ext4_before_clearing_provenance(
+    ) -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local_tools = temp.path().join("local-tools.ext4");
+        std::fs::write(&local_tools, b"local tools")?;
+        let mut config = AppConfig {
+            deps_path: temp.path().join("deps"),
+            ..AppConfig::default()
+        };
+        config.tools.drive_path = Some(local_tools.clone());
+        config.tools.version = Some("0.1.0".to_string());
+        let tools_path = config.resolved_tools_drive_path_for_version("0.1.0")?;
+        let tools_dir = tools_path.parent().expect("tools directory").to_path_buf();
+        std::fs::create_dir_all(&tools_dir)?;
+        std::fs::write(&tools_path, b"registry tools")?;
+        let cached_source = fake_tools_source('f');
+        super::write_tools_drive_source(&tools_dir, &cached_source)?;
+
+        let error = super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution)
+            .await
+            .expect_err("mismatched local source must not reuse cached ext4");
+        assert!(format!("{error:#}").contains("conflicts"), "{error:#}");
+        assert_eq!(
+            super::read_tools_drive_source(&tools_dir)?,
+            Some(cached_source)
+        );
+
+        std::fs::write(&local_tools, b"registry tools")?;
+        let prepared =
+            super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution).await?;
+        assert!(prepared.tools_drive_source.is_none());
+        assert!(prepared.image_config_path.is_none());
+        assert!(super::read_tools_drive_source(&tools_dir)?.is_none());
         Ok(())
     }
 
