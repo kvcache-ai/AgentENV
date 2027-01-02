@@ -2782,11 +2782,15 @@ where
         }
 
         let runtime_info = sandbox.runtime_info();
+        let tools_drive_source = runtime_info.tools_drive_source.clone();
         let runtime_artifacts = runtime_info.runtime_artifacts.clone();
         let runtime_resources = resources_with_runtime_info(plan.resources(), runtime_info);
         let transitional_metadata = plan.transitional_metadata().map(|metadata| {
             let mut metadata = metadata.clone();
             metadata.resources = runtime_resources;
+            if let Some(source) = tools_drive_source.clone() {
+                metadata.runtime_versions.tools_drive_source = Some(source);
+            }
             metadata
         });
 
@@ -2896,6 +2900,9 @@ where
                     metadata.paused_retention_deadline = None;
                     if is_resume {
                         metadata.paused_state = None;
+                    }
+                    if let Some(source) = tools_drive_source {
+                        metadata.runtime_versions.tools_drive_source = Some(source);
                     }
                     metadata.update_timeout(launch_timeout);
                 },

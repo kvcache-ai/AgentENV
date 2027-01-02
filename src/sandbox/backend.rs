@@ -19,7 +19,7 @@ use super::{
     ProcessOutput, SandboxLaunchConfig, SandboxNetworkPolicy,
 };
 use crate::sandbox::CustomExtensionParams;
-use crate::snapshot::{SnapshotHandle, SnapshotRecord};
+use crate::snapshot::{SnapshotHandle, SnapshotRecord, ToolsDriveSource};
 use crate::types::{RuntimeArtifactSet, SandboxId};
 
 /// A concrete sandbox backend's paused state.
@@ -104,6 +104,8 @@ pub struct SandboxForkSpec {
 pub struct SandboxRuntimeInfo {
     pub rootfs_virtual_size: Option<u64>,
     pub runtime_artifacts: RuntimeArtifactSet,
+    /// Registry-backed tools drive source resolved while starting this sandbox.
+    pub tools_drive_source: Option<ToolsDriveSource>,
 }
 
 /// Lifecycle interface for a single sandbox instance.

@@ -5,16 +5,18 @@ use anyhow::{bail, Context, Result};
 use tracing::{debug, warn};
 
 use crate::sandbox::SandboxExecutor;
-use crate::snapshot::SnapshotRuntimeVersions;
+use crate::snapshot::{SnapshotRuntimeVersions, ToolsDriveSource};
 
 /// Read the versions a sandbox is running under. `vmm_binary` is the
-/// VMM the sandbox runs on, asked for its version, and
-/// `tools_drive_version` is the one the sandbox was given.
+/// VMM the sandbox runs on, asked for its version, `tools_drive_version`
+/// is the one the sandbox was given, and `tools_drive_source` is the
+/// resolved registry source when the tools drive came from an OCI registry.
 #[tracing::instrument(skip(sandbox))]
 pub async fn probe_runtime_versions(
     sandbox: &impl SandboxExecutor,
     vmm_binary: PathBuf,
     tools_drive_version: String,
+    tools_drive_source: Option<ToolsDriveSource>,
 ) -> Result<SnapshotRuntimeVersions> {
     let (kernel_version, firecracker_version, envd_version) = tokio::join!(
         probe_kernel_version(sandbox),
@@ -28,7 +30,11 @@ pub async fn probe_runtime_versions(
 
     debug!(
         kernel_version,
-        firecracker_version, envd_version, tools_drive_version, "probed runtime versions"
+        firecracker_version,
+        envd_version,
+        tools_drive_version,
+        tools_drive_source = ?tools_drive_source,
+        "probed runtime versions"
     );
 
     Ok(SnapshotRuntimeVersions::new(
@@ -36,7 +42,8 @@ pub async fn probe_runtime_versions(
         firecracker_version,
         envd_version,
         tools_drive_version,
-    ))
+    )
+    .with_tools_drive_source(tools_drive_source))
 }
 
 async fn probe_envd_version(sandbox: &impl SandboxExecutor) -> Result<String> {

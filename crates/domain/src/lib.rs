@@ -42,8 +42,8 @@ pub use snapshot::{
     CommandContext, CommittedAttachedDrive, MemoryStartupPackInfo, PersistedDiskImagePublication,
     SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor, SnapshotListFilter,
     SnapshotManifest, SnapshotPlacement, SnapshotRecord, SnapshotRuntimeVersions, SnapshotSource,
-    SnapshotSourceKind, SnapshotVolume, StartupCommand, FIRECRACKER_BACKEND, LAYERS_DIR,
-    QEMU_BACKEND,
+    SnapshotSourceKind, SnapshotVolume, StartupCommand, ToolsDriveSource, FIRECRACKER_BACKEND,
+    LAYERS_DIR, QEMU_BACKEND,
 };
 pub use team::{
     ApiKeyHash, ApiKeyIdentity, ApiKeyRecord, NewApiKey, Scope, TeamBan, TeamId, TeamLimits,

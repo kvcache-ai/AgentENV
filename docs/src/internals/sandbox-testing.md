@@ -34,8 +34,11 @@ This policy does not remove `no-kvmapf` from existing guest command lines.
   - **Key fields**
     - `firecracker_binary`: path to the `firecracker` executable.
     - `kernel_image`: path to `vmlinux.bin`.
-    - `tools_drive_version`: immutable tools drive identity. The node resolves it to
-      `<deps_path>/tools/<version>/tools.ext4` before mounting it as `/dev/vda`.
+    - `tools_drive_version`, optional `tools_drive_source`: immutable tools drive
+      identity and, for registry-backed drives, the resolved OCI source and
+      manifest digest. The node resolves the version to
+      `<deps_path>/tools/<version>/tools.ext4` (or its OverlayBD image) before
+      mounting it as `/dev/vda`.
     - `user_image_config`: overlaybd config for the writable user image (`/dev/vdb`).
     - `boot_args`: kernel boot args (e.g. `console=ttyS0 ... init=/init`).
     - `vcpu_count`, `mem_size_mib`: VM size.

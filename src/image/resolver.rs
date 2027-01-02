@@ -19,6 +19,7 @@ use crate::metadata::MetaClient;
 use crate::prometheus::MetricGuard;
 use crate::repository::Repository;
 use crate::types::{ImageTag, TeamId};
+use agentenv_domain::ToolsDriveSource;
 
 const IMAGE_RESOLVE_STAGE_DURATION: &str = "agentenv_image_resolve_stage_duration_seconds";
 
@@ -56,6 +57,12 @@ pub struct ResolvedBlockImage {
     /// Raw source image config JSON, `None` when the image source has no config
     /// (e.g. bare overlaybd config path) or when loaded from a legacy cache entry.
     pub raw_config: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedTools {
+    pub(crate) image: Option<ResolvedBlockImage>,
+    pub(crate) source: ToolsDriveSource,
 }
 
 pub struct ImageResolver {
@@ -165,15 +172,17 @@ impl ImageResolver {
         ))
     }
 
-    pub(crate) async fn resolve_tools(
-        mut self,
-        image_ref: &str,
-    ) -> ImageResult<Option<ResolvedBlockImage>> {
-        // System dependencies use their configured release source, independently
-        // of the admission policy and conversion settings for user images.
+    pub(crate) async fn resolve_tools(mut self, image_ref: &str) -> ImageResult<ResolvedTools> {
+        // Configured tools sources are system dependencies and stay independent
+        // of the admission policy for user images. Recorded snapshot sources
+        // are checked against that policy by `resolve_recorded_tools`.
         let arch = detect_arch()?;
         let mut fetched =
             oci_image::fetch_oci_manifest(&self.regctl_binary, image_ref, &arch, None).await?;
+        let source = ToolsDriveSource {
+            image_ref: fetched.selected_image_ref.clone(),
+            manifest_digest: Some(fetched.manifest_digest.clone()),
+        };
         if fetched.format() != ImageFormat::OverlaybdNative {
             let metadata = oci_image::fetch_oci_image_config_metadata(
                 &self.regctl_binary,
@@ -188,7 +197,12 @@ impl ImageResolver {
                 .get("io.agentenv.tools-drive.format")
                 .map(String::as_str)
             {
-                None => return Ok(None),
+                None => {
+                    return Ok(ResolvedTools {
+                        image: None,
+                        source,
+                    })
+                }
                 Some("oci-rootfs-v1") => {}
                 Some(format) => {
                     return Err(ImageError::UnsupportedImage {
@@ -210,9 +224,66 @@ impl ImageResolver {
             self.try_referrers_overlaybd_prefixes.clear();
             fetched.repository_scope = Some("tools-oci-rootfs-v1".into());
         }
-        self.resolve_fetched_manifest(image_ref, &arch, fetched, None)
-            .await
-            .map(Some)
+        let image = self
+            .resolve_fetched_manifest(image_ref, &arch, fetched, None)
+            .await?;
+        Ok(ResolvedTools {
+            image: Some(image),
+            source,
+        })
+    }
+
+    /// Resolve the tools drive from a source recorded in a snapshot or paused
+    /// sandbox. The restoring host's registry allowlist governs the recorded
+    /// reference, and a recorded manifest digest must match what the registry
+    /// returns.
+    pub(crate) async fn resolve_recorded_tools(
+        self,
+        source: &ToolsDriveSource,
+    ) -> ImageResult<ResolvedTools> {
+        self.validate_recorded_tools_source(source)?;
+        let resolved = self.resolve_tools(&source.image_ref).await?;
+        verify_resolved_tools_source(source, &resolved.source).map_err(ImageError::Other)?;
+        Ok(resolved)
+    }
+
+    pub(crate) fn validate_recorded_tools_source(
+        &self,
+        source: &ToolsDriveSource,
+    ) -> ImageResult<()> {
+        let image_ref = source.image_ref.trim();
+        if image_ref.is_empty() {
+            return Err(ImageError::InvalidReference {
+                reason: "recorded tools drive image reference must be non-empty".into(),
+            });
+        }
+        if registry_host_of(image_ref).is_none() {
+            return Err(ImageError::InvalidReference {
+                reason: format!(
+                    "recorded tools drive image reference '{image_ref}' must be a fully qualified OCI reference with a registry host"
+                ),
+            });
+        }
+        image_ref_candidates(image_ref, &[], self.allowed_registries.as_deref())?;
+        if let Some(digest) = source.manifest_digest.as_deref() {
+            if !crate::digest::is_sha256_digest(digest) {
+                return Err(ImageError::InvalidReference {
+                    reason: format!(
+                        "recorded tools drive manifest digest '{digest}' is not a canonical SHA-256 digest"
+                    ),
+                });
+            }
+            if let Some((_, reference_digest)) = image_ref.rsplit_once('@') {
+                if reference_digest != digest {
+                    return Err(ImageError::InvalidReference {
+                        reason: format!(
+                            "recorded tools drive reference '{image_ref}' pins {reference_digest}, but the recorded manifest digest is {digest}"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn with_repository(mut self, repository: Arc<dyn Repository>, meta: MetaClient) -> Self {
@@ -689,6 +760,26 @@ fn validate_registry_auth_for_format(
         return Err(ImageError::UnsupportedImage {
             reason: "fromImageRegistry is not supported for OverlayBD images (including OverlayBD referrers); use a standard OCI image or omit fromImageRegistry and configure server-side registry credentials".into(),
         });
+    }
+    Ok(())
+}
+
+fn verify_resolved_tools_source(
+    recorded: &ToolsDriveSource,
+    resolved: &ToolsDriveSource,
+) -> Result<()> {
+    if let Some(expected) = recorded.manifest_digest.as_deref() {
+        match resolved.manifest_digest.as_deref() {
+            Some(actual) if actual == expected => {}
+            Some(actual) => bail!(
+                "tools drive '{}' resolved to manifest digest {actual}, but the recorded manifest digest is {expected}",
+                recorded.image_ref
+            ),
+            None => bail!(
+                "tools drive '{}' resolved without a manifest digest; cannot verify recorded manifest digest {expected}",
+                recorded.image_ref
+            ),
+        }
     }
     Ok(())
 }
@@ -1611,6 +1702,55 @@ mod tests {
             Err(ImageError::InvalidReference { .. })
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorded_tools_source_enforces_allowed_registries_before_fetch() {
+        let temp = TempDir::new().unwrap();
+        let mut resolver = test_resolver_with_search(&temp, vec![]);
+        resolver.allowed_registries = Some(vec!["allowed.example".to_string()]);
+        let source = agentenv_domain::ToolsDriveSource {
+            image_ref: "denied.example/tools@sha256:abc".into(),
+            manifest_digest: Some(format!("sha256:{}", "a".repeat(64))),
+        };
+
+        let error = resolver
+            .resolve_recorded_tools(&source)
+            .await
+            .expect_err("disallowed recorded registry must fail before network");
+        assert!(matches!(error, ImageError::InvalidReference { .. }));
+        assert!(error.to_string().contains("allowed registr"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn recorded_tools_source_requires_qualified_reference_and_well_formed_digest() {
+        let temp = TempDir::new().unwrap();
+        let sources = [
+            agentenv_domain::ToolsDriveSource {
+                image_ref: "tools:0.1.0".into(),
+                manifest_digest: None,
+            },
+            agentenv_domain::ToolsDriveSource {
+                image_ref: "ghcr.io/example/tools:0.1.0".into(),
+                manifest_digest: Some("sha512:abc".into()),
+            },
+            agentenv_domain::ToolsDriveSource {
+                image_ref: format!("ghcr.io/example/tools@sha256:{}", "b".repeat(64)),
+                manifest_digest: Some(format!("sha256:{}", "a".repeat(64))),
+            },
+        ];
+
+        for source in sources {
+            let resolver = test_resolver_with_search(&temp, vec![]);
+            let error = resolver
+                .resolve_recorded_tools(&source)
+                .await
+                .expect_err("invalid recorded source must fail before network");
+            assert!(
+                matches!(error, ImageError::InvalidReference { .. }),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]

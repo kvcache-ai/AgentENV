@@ -32,6 +32,7 @@ pub fn snapshot_config_for_test(source: super::SnapshotSource) -> super::Snapsho
             tools_drive_version: crate::cfg::ConfigManager::global_config()
                 .resolved_tools_version()
                 .to_string(),
+            tools_drive_source: None,
         },
         virtualization_mode: crate::cfg::ConfigManager::global_config().virtualization_mode,
         image_configs: crate::types::ImageConfigs::new(),

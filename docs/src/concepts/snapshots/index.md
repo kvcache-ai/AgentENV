@@ -40,6 +40,9 @@ A snapshot preserves:
   reusing the source volume identities.
 - CPU, memory, and disk settings, together with command context such as
   environment variables, working directory, user, and startup commands.
+- The resolved tools drive OCI source and manifest digest when the sandbox used
+  a registry-backed tools drive. Legacy snapshots only record the tools drive
+  version and fall back to the restoring host's configured source.
 
 ---
 

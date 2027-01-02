@@ -117,10 +117,17 @@ The default release is selected automatically; most deployments can leave this s
 | `drive_path` | string | unset | Local tools ext4 source imported into the versioned dependency directory; requires an explicit `version` |
 | `control_plane_port` | integer | `49983` | Port used by envd inside the guest |
 
-Snapshots and paused sandboxes record only `tools_drive_version`. Launch and
-restore fetch that version from the configured URL template when it is missing
-locally. Releases must be immutable and retained for the lifetime of their
+Snapshots and paused sandboxes record `tools_drive_version`, and for a
+registry-backed tools drive the resolved fully qualified OCI reference and
+manifest digest when available. Launch and restore prefer the recorded source,
+subject to the restoring host's `[image.resolver].allowed_registries` policy,
+and fall back to the configured URL template (or bundled manifest) for legacy
+records that only record a version. A recorded manifest digest must match the
+resolved source and any cached drive's recorded provenance; an unavailable
+source or conflicting digest fails the restore instead of substituting another
+release. Releases must be immutable and retained for the lifetime of their
 snapshots; changing the default version affects new sandboxes and templates.
+Locally imported drives from `drive_path` have no OCI source.
 
 OCI tools rootfs images carry `io.agentenv.tools-drive.format=oci-rootfs-v1`
 (the tools Dockerfile adds it automatically). They are downloaded and converted

@@ -268,13 +268,12 @@ impl QemuSandbox {
 
     /// Start the sandbox WITHOUT waiting for envd's readiness.
     pub(crate) async fn start_nowait(&mut self) -> Result<()> {
-        let config = self.launch.runtime_config()?;
         // Windows guests run their own disk without the tools drive.
-        if config.guest_os == GuestOs::Linux {
-            self.resources
-                .prepare_tools_drive(&config.common.tools_drive_version)
-                .await?;
+        if self.launch.guest_os() == GuestOs::Linux {
+            let common = self.launch.common_mut();
+            self.resources.prepare_tools_drive(common).await?;
         }
+        let config = self.launch.runtime_config()?;
         config.validate(ConfigManager::global_config())?;
         let global_config = ConfigManager::global_config();
         crate::deps::ensure_qemu(global_config).await?;
@@ -1485,6 +1484,7 @@ impl SandboxBackend for QemuSandbox {
             runtime_artifacts: RuntimeArtifactSet::from_overlaybd_image_configs(
                 self.runtime_image_config_paths(),
             ),
+            tools_drive_source: self.launch.common().tools_drive_source.clone(),
         }
     }
 
@@ -1578,6 +1578,13 @@ impl LaunchMode {
         match self {
             Self::Fresh(config) => &config.common,
             Self::Snapshot(config) | Self::Paused(config) => &config.common,
+        }
+    }
+
+    fn common_mut(&mut self) -> &mut SandboxCommonConfig {
+        match self {
+            Self::Fresh(config) => &mut config.common,
+            Self::Snapshot(config) | Self::Paused(config) => &mut config.common,
         }
     }
 

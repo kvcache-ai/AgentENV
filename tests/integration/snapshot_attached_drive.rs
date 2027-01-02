@@ -203,6 +203,7 @@ async fn publish_capture(
             tools_drive_version: ConfigManager::global_config()
                 .resolved_tools_version()
                 .to_string(),
+            tools_drive_source: None,
         },
         virtualization_mode: agentenv::cfg::ConfigManager::global_config().virtualization_mode,
         image_configs: agentenv::types::ImageConfigs::new(),

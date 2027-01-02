@@ -32,9 +32,14 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
     let source_id = original.sandbox_id();
     let result = async {
         original.start().await?;
-        let runtime_versions =
-            agentenv::sandbox::probe_runtime_versions(&original, vmm_binary, tools_drive_version)
-                .await?;
+        let tools_drive_source = SandboxBackend::runtime_info(&original).tools_drive_source;
+        let runtime_versions = agentenv::sandbox::probe_runtime_versions(
+            &original,
+            vmm_binary,
+            tools_drive_version,
+            tools_drive_source,
+        )
+        .await?;
         let rootfs_bytes = SandboxBackend::runtime_info(&original)
             .rootfs_virtual_size
             .context("source sandbox has no rootfs virtual size")?;

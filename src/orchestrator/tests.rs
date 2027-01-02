@@ -30,7 +30,7 @@ use crate::sandbox::{
     SandboxLogEntry, SandboxMetric, SandboxNetworkEgressPolicy, SandboxNetworkPolicy,
     SandboxRuntimeInfo,
 };
-use crate::snapshot::{SnapshotHandle, SnapshotRecord};
+use crate::snapshot::{SnapshotHandle, SnapshotRecord, ToolsDriveSource};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 
 const STATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -1187,8 +1187,13 @@ fn write_local_commit_image_config(path: &Path, file: &Path, digest: &str, size:
 async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());
+    let tools_drive_source = ToolsDriveSource {
+        image_ref: "ghcr.io/example/tools@sha256:abc".to_string(),
+        manifest_digest: Some("sha256:abc".to_string()),
+    };
     behavior.set_runtime_info(SandboxRuntimeInfo {
         rootfs_virtual_size: Some((3 * 1024 * 1024) + 1),
+        tools_drive_source: Some(tools_drive_source.clone()),
         ..Default::default()
     });
     let orchestrator =
@@ -1238,6 +1243,10 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
     assert_eq!(created.snapshot_id, "ubuntu:24.04");
     assert_eq!(created.snapshot_alias, None);
     assert_eq!(created.resources, expected_resources);
+    assert_eq!(
+        created.runtime_versions.tools_drive_source,
+        Some(tools_drive_source)
+    );
     assert_proxy_ready(&orchestrator, &created.id).await?;
     Ok(())
 }

@@ -155,6 +155,16 @@ impl StartupCommand {
     }
 }
 
+/// Registry source of a tools drive resolved for a sandbox or snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolsDriveSource {
+    /// Fully qualified OCI reference of the tools drive, including its digest when resolved.
+    pub image_ref: String,
+    /// Manifest digest resolved for the image reference, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SnapshotRuntimeVersions {
     pub kernel_version: String,
@@ -165,6 +175,10 @@ pub struct SnapshotRuntimeVersions {
     pub envd_version: String,
     #[serde(default)]
     pub tools_drive_version: String,
+    /// Registry source resolved for a registry-backed tools drive. Legacy
+    /// records omit it and resolve the configured source from the version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_drive_source: Option<ToolsDriveSource>,
 }
 
 impl SnapshotRuntimeVersions {
@@ -179,6 +193,12 @@ impl SnapshotRuntimeVersions {
             vmm_version,
             envd_version,
             tools_drive_version,
+            tools_drive_source: None,
         }
+    }
+
+    pub fn with_tools_drive_source(mut self, tools_drive_source: Option<ToolsDriveSource>) -> Self {
+        self.tools_drive_source = tools_drive_source;
+        self
     }
 }

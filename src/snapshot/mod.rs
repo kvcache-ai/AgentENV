@@ -22,6 +22,7 @@ pub use agentenv_domain::{
     PersistedDiskImagePublication, SnapshotAlias, SnapshotConfig, SnapshotId, SnapshotListCursor,
     SnapshotListFilter, SnapshotManifest, SnapshotPlacement, SnapshotRecord,
     SnapshotRuntimeVersions, SnapshotSource, SnapshotSourceKind, SnapshotVolume, StartupCommand,
+    ToolsDriveSource,
 };
 pub use agentenv_metadata::{SnapshotEntry, SnapshotState};
 pub use gc::{open_metadata, open_metadata_read_only, open_node_metadata, SnapshotGcStorage};
