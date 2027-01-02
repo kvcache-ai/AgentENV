@@ -134,6 +134,7 @@ impl SnapshotConfig {
                 vmm_version: "firecracker".into(),
                 envd_version: "envd".into(),
                 tools_drive_version: "0.1.0".into(),
+                tools_drive_source: None,
             },
             virtualization_mode: VirtualizationMode::default(),
             image_configs: ImageConfigs::new(),
@@ -427,6 +428,46 @@ mod tests {
             .runtime_versions
             .tools_drive_version
             .is_empty());
+    }
+
+    #[test]
+    fn legacy_snapshot_without_tools_drive_source_remains_readable() {
+        let value = serde_json::to_value(SnapshotRecord::mock_ready(SnapshotManifest::mock()))
+            .expect("serialize record");
+        assert!(value["config"]["runtime_versions"]
+            .get("tools_drive_source")
+            .is_none());
+
+        let record: SnapshotRecord =
+            serde_json::from_value(value).expect("deserialize legacy snapshot record");
+
+        assert!(record.config.runtime_versions.tools_drive_source.is_none());
+    }
+
+    #[test]
+    fn snapshot_runtime_versions_round_trip_tools_drive_source() {
+        let source = crate::ToolsDriveSource {
+            image_ref: "ghcr.io/example/tools@sha256:abc".to_string(),
+            manifest_digest: Some("sha256:abc".to_string()),
+        };
+        let mut record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
+        record.config.runtime_versions.tools_drive_source = Some(source.clone());
+
+        let value = serde_json::to_value(&record).expect("serialize record");
+        assert_eq!(
+            value["config"]["runtime_versions"]["tools_drive_source"]["image_ref"],
+            "ghcr.io/example/tools@sha256:abc"
+        );
+        assert_eq!(
+            value["config"]["runtime_versions"]["tools_drive_source"]["manifest_digest"],
+            "sha256:abc"
+        );
+
+        let decoded: SnapshotRecord = serde_json::from_value(value).expect("deserialize record");
+        assert_eq!(
+            decoded.config.runtime_versions.tools_drive_source,
+            Some(source)
+        );
     }
 
     #[test]

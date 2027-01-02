@@ -756,6 +756,25 @@ mod tests {
     }
 
     #[test]
+    fn paused_state_preserves_tools_drive_source() -> Result<()> {
+        let mut common = FirecrackerCommonConfig::from_app_config(&base_app_config())?;
+        let source = crate::snapshot::ToolsDriveSource {
+            image_ref: "ghcr.io/example/tools@sha256:abc".to_string(),
+            manifest_digest: Some("sha256:abc".to_string()),
+        };
+        common.sandbox.tools_drive_source = Some(source.clone());
+
+        let encoded = serde_json::to_value(&common)?;
+        assert_eq!(
+            encoded["tools_drive_source"]["image_ref"],
+            "ghcr.io/example/tools@sha256:abc"
+        );
+        let decoded: FirecrackerCommonConfig = serde_json::from_value(encoded)?;
+        assert_eq!(decoded.sandbox.tools_drive_source, Some(source));
+        Ok(())
+    }
+
+    #[test]
     fn persisted_common_config_accepts_removed_ublk_field() -> Result<()> {
         let mut common = FirecrackerCommonConfig::from_app_config(&base_app_config())?;
         common.sandbox.rootfs_image_config = Some(OverlaybdConfig {
@@ -841,13 +860,22 @@ mod tests {
     #[test]
     fn runnable_snapshot_uses_its_tools_drive_version() -> Result<()> {
         let snapshot_version = "9.9.9";
+        let tools_drive_source = crate::snapshot::ToolsDriveSource {
+            image_ref: "ghcr.io/example/tools@sha256:abc".to_string(),
+            manifest_digest: Some("sha256:abc".to_string()),
+        };
         let mut record = SnapshotRecord::mock_ready(SnapshotManifest::mock());
         record.config.runtime_versions.tools_drive_version = snapshot_version.to_string();
+        record.config.runtime_versions.tools_drive_source = Some(tools_drive_source.clone());
         let snapshot = crate::snapshot::SnapshotHandle::record_from_test_manifest(record, &[]);
 
         let config = FirecrackerSnapshotConfig::from_runnable_snapshot(&snapshot)?;
 
         assert_eq!(config.common.sandbox.tools_drive_version, snapshot_version);
+        assert_eq!(
+            config.common.sandbox.tools_drive_source,
+            Some(tools_drive_source)
+        );
         Ok(())
     }
 

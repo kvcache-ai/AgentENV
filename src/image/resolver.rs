@@ -19,6 +19,7 @@ use crate::metadata::MetaClient;
 use crate::prometheus::MetricGuard;
 use crate::repository::Repository;
 use crate::types::{ImageTag, TeamId};
+use agentenv_domain::ToolsDriveSource;
 
 const IMAGE_RESOLVE_STAGE_DURATION: &str = "agentenv_image_resolve_stage_duration_seconds";
 
@@ -56,6 +57,12 @@ pub struct ResolvedBlockImage {
     /// Raw source image config JSON, `None` when the image source has no config
     /// (e.g. bare overlaybd config path) or when loaded from a legacy cache entry.
     pub raw_config: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedTools {
+    pub(crate) image: Option<ResolvedBlockImage>,
+    pub(crate) source: ToolsDriveSource,
 }
 
 pub struct ImageResolver {
@@ -165,15 +172,34 @@ impl ImageResolver {
         ))
     }
 
-    pub(crate) async fn resolve_tools(
+    pub(crate) async fn resolve_tools(self, image_ref: &str) -> ImageResult<ResolvedTools> {
+        self.resolve_tools_with_expected_digest(image_ref, None)
+            .await
+    }
+
+    async fn resolve_tools_with_expected_digest(
         mut self,
         image_ref: &str,
-    ) -> ImageResult<Option<ResolvedBlockImage>> {
-        // System dependencies use their configured release source, independently
-        // of the admission policy and conversion settings for user images.
+        expected_manifest_digest: Option<&str>,
+    ) -> ImageResult<ResolvedTools> {
+        // Configured tools sources are system dependencies and stay independent
+        // of the admission policy for user images. Recorded snapshot sources
+        // are checked against that policy by `resolve_recorded_tools`.
         let arch = detect_arch()?;
         let mut fetched =
             oci_image::fetch_oci_manifest(&self.regctl_binary, image_ref, &arch, None).await?;
+        if let Some(expected) = expected_manifest_digest {
+            if fetched.manifest_digest.as_str() != expected {
+                return Err(ImageError::Other(anyhow!(
+                    "tools drive '{image_ref}' resolved to manifest digest {}, but the recorded manifest digest is {expected}",
+                    fetched.manifest_digest
+                )));
+            }
+        }
+        let source = ToolsDriveSource {
+            image_ref: fetched.selected_image_ref.clone(),
+            manifest_digest: Some(fetched.manifest_digest.clone()),
+        };
         if fetched.format() != ImageFormat::OverlaybdNative {
             let metadata = oci_image::fetch_oci_image_config_metadata(
                 &self.regctl_binary,
@@ -188,7 +214,12 @@ impl ImageResolver {
                 .get("io.agentenv.tools-drive.format")
                 .map(String::as_str)
             {
-                None => return Ok(None),
+                None => {
+                    return Ok(ResolvedTools {
+                        image: None,
+                        source,
+                    })
+                }
                 Some("oci-rootfs-v1") => {}
                 Some(format) => {
                     return Err(ImageError::UnsupportedImage {
@@ -210,9 +241,59 @@ impl ImageResolver {
             self.try_referrers_overlaybd_prefixes.clear();
             fetched.repository_scope = Some("tools-oci-rootfs-v1".into());
         }
-        self.resolve_fetched_manifest(image_ref, &arch, fetched, None)
-            .await
-            .map(Some)
+        let image = self
+            .resolve_fetched_manifest(image_ref, &arch, fetched, None)
+            .await?;
+        Ok(ResolvedTools {
+            image: Some(image),
+            source,
+        })
+    }
+
+    /// Resolve the tools drive from a source recorded in a snapshot or paused
+    /// sandbox. The restoring host's registry allowlist governs the recorded
+    /// reference, and a recorded manifest digest must match what the registry
+    /// returns.
+    pub(crate) async fn resolve_recorded_tools(
+        self,
+        source: &ToolsDriveSource,
+    ) -> ImageResult<ResolvedTools> {
+        self.validate_recorded_tools_source(source)?;
+        self.resolve_tools_with_expected_digest(
+            &source.image_ref,
+            source.manifest_digest.as_deref(),
+        )
+        .await
+    }
+
+    pub(crate) fn validate_recorded_tools_source(
+        &self,
+        source: &ToolsDriveSource,
+    ) -> ImageResult<()> {
+        let image_ref = source.image_ref.trim();
+        if image_ref.is_empty() {
+            return Err(ImageError::InvalidReference {
+                reason: "recorded tools drive image reference must be non-empty".into(),
+            });
+        }
+        if registry_host_of(image_ref).is_none() {
+            return Err(ImageError::InvalidReference {
+                reason: format!(
+                    "recorded tools drive image reference '{image_ref}' must be a fully qualified OCI reference with a registry host"
+                ),
+            });
+        }
+        image_ref_candidates(image_ref, &[], self.allowed_registries.as_deref())?;
+        if let Some(digest) = source.manifest_digest.as_deref() {
+            if !crate::digest::is_sha256_digest(digest) {
+                return Err(ImageError::InvalidReference {
+                    reason: format!(
+                        "recorded tools drive manifest digest '{digest}' is not a canonical SHA-256 digest"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn with_repository(mut self, repository: Arc<dyn Repository>, meta: MetaClient) -> Self {
@@ -1611,6 +1692,151 @@ mod tests {
             Err(ImageError::InvalidReference { .. })
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorded_tools_source_enforces_allowed_registries_before_fetch() {
+        let temp = TempDir::new().unwrap();
+        let mut resolver = test_resolver_with_search(&temp, vec![]);
+        resolver.allowed_registries = Some(vec!["allowed.example".to_string()]);
+        let source = agentenv_domain::ToolsDriveSource {
+            image_ref: "denied.example/tools@sha256:abc".into(),
+            manifest_digest: Some(format!("sha256:{}", "a".repeat(64))),
+        };
+
+        let error = resolver
+            .resolve_recorded_tools(&source)
+            .await
+            .expect_err("disallowed recorded registry must fail before network");
+        assert!(matches!(error, ImageError::InvalidReference { .. }));
+        assert!(error.to_string().contains("allowed registr"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn recorded_tools_source_requires_qualified_reference_and_well_formed_digest() {
+        let temp = TempDir::new().unwrap();
+        let sources = [
+            agentenv_domain::ToolsDriveSource {
+                image_ref: "tools:0.1.0".into(),
+                manifest_digest: None,
+            },
+            agentenv_domain::ToolsDriveSource {
+                image_ref: "ghcr.io/example/tools:0.1.0".into(),
+                manifest_digest: Some("sha512:abc".into()),
+            },
+        ];
+
+        for source in sources {
+            let resolver = test_resolver_with_search(&temp, vec![]);
+            let error = resolver
+                .resolve_recorded_tools(&source)
+                .await
+                .expect_err("invalid recorded source must fail before network");
+            assert!(
+                matches!(error, ImageError::InvalidReference { .. }),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recorded_tools_digest_mismatch_stops_before_config_fetch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let log = temp.path().join("regctl.log");
+        let script = temp.path().join("fake-regctl");
+        let manifest = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":2},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","size":3}]}"#;
+        let script_body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s' '{}'\n",
+            log.display(),
+            manifest
+        );
+        std::fs::write(&script, script_body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut resolver = test_resolver_with_search(&temp, vec![]);
+        resolver.regctl_binary = script;
+        let source = agentenv_domain::ToolsDriveSource {
+            image_ref: "ghcr.io/example/tools:0.1.0".into(),
+            manifest_digest: Some(format!("sha256:{}", "0".repeat(64))),
+        };
+
+        let error = resolver
+            .resolve_recorded_tools(&source)
+            .await
+            .expect_err("moved tag must fail before config or layer fetch");
+        assert!(
+            error.to_string().contains("recorded manifest digest"),
+            "{error}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("manifest get"), "{calls}");
+        assert!(!calls.contains("blob get"), "{calls}");
+    }
+
+    #[tokio::test]
+    async fn recorded_tools_index_digest_passes_selected_manifest_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let log = temp.path().join("regctl-index.log");
+        let script = temp.path().join("fake-regctl-index");
+        let index_digest = format!("sha256:{}", "a".repeat(64));
+        let config_body = r#"{"architecture":"test","os":"linux","config":{}}"#;
+        let config_digest = crate::digest::sha256_digest(config_body.as_bytes());
+        let layer_digest = format!("sha256:{}", "2".repeat(64));
+        let child_manifest = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{config_digest}","size":{}}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{layer_digest}","size":3}}]}}"#,
+            config_body.len()
+        );
+        let child_digest = crate::digest::sha256_digest(child_manifest.as_bytes());
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        let index_body = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{child_digest}","size":{},"platform":{{"architecture":"{arch}","os":"linux"}}}}]}}"#,
+            child_manifest.len()
+        );
+        let script_body = r#"#!/bin/sh
+printf '%s\n' "$*" >> '__LOG__'
+case "$*" in
+  *"manifest get"*)
+    case "$*" in
+      *'__INDEX__'*) printf '%s' '__INDEX_BODY__' ;;
+      *) printf '%s' '__CHILD__' ;;
+    esac
+    ;;
+  *"blob get"*) printf '%s' '__CONFIG__' ;;
+  *) exit 1 ;;
+esac
+"#
+        .replace("__LOG__", &log.display().to_string())
+        .replace("__INDEX__", &index_digest)
+        .replace("__INDEX_BODY__", &index_body)
+        .replace("__CHILD__", &child_manifest)
+        .replace("__CONFIG__", config_body);
+        std::fs::write(&script, script_body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut resolver = test_resolver_with_search(&temp, vec![]);
+        resolver.regctl_binary = script;
+        let source = agentenv_domain::ToolsDriveSource {
+            image_ref: format!("ghcr.io/example/tools@{index_digest}"),
+            manifest_digest: Some(child_digest.clone()),
+        };
+
+        let resolved = resolver
+            .resolve_recorded_tools(&source)
+            .await
+            .expect("index digest source should match the selected manifest");
+        assert!(resolved.image.is_none());
+        assert_eq!(
+            resolved.source.manifest_digest.as_deref(),
+            Some(child_digest.as_str())
+        );
     }
 
     #[tokio::test]

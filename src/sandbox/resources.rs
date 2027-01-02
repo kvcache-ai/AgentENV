@@ -43,16 +43,29 @@ pub(crate) struct SandboxResources {
 }
 
 impl SandboxResources {
-    /// Open the shared read-only tools device when `tools_drive_version` is
-    /// published as an image; legacy ext4 tools drives need no device.
-    pub(crate) async fn prepare_tools_drive(&mut self, tools_drive_version: &str) -> Result<()> {
+    /// Resolve the tools drive from its recorded or configured source, open the
+    /// shared read-only device when it is published as an image, and retain the
+    /// resolved source on `common` for pause and snapshot records.
+    pub(crate) async fn prepare_tools_drive(
+        &mut self,
+        common: &mut SandboxCommonConfig,
+        mode: crate::deps::ToolsDriveMode,
+    ) -> Result<()> {
         if self.tools_ublk_device.is_some() {
             return Ok(());
         }
         let config = ConfigManager::global_config();
-        if let Some(image_config) =
-            crate::sandbox::resolve_tools_image(config, tools_drive_version).await?
-        {
+        let prepared = crate::sandbox::resolve_tools_image(
+            config,
+            &common.tools_drive_version,
+            common.tools_drive_source.as_ref(),
+            mode,
+        )
+        .await?;
+        if let Some(source) = prepared.tools_drive_source {
+            common.tools_drive_source = Some(source);
+        }
+        if let Some(image_config) = prepared.image_config_path {
             self.tools_ublk_device = Some(
                 UblkDeviceManager::global()
                     .get_or_create_shared_tools(&UblkCreateSpec {

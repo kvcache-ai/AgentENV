@@ -18,7 +18,7 @@ use crate::sandbox::{
     GuestMetadata, OverlaybdConfig, SandboxLaunchConfig, SandboxNetworkPolicy,
     SnapshotRuntimeManifest,
 };
-use crate::snapshot::{SnapshotHandle, SnapshotRecord};
+use crate::snapshot::{SnapshotHandle, SnapshotRecord, ToolsDriveSource};
 use crate::types::SandboxId;
 
 /// Extra drives are exposed as `/dev/vdc..=/dev/vdz`.
@@ -28,6 +28,10 @@ pub(crate) const MAX_EXTRA_DRIVES: usize = (b'z' - b'c' + 1) as usize;
 pub struct SandboxCommonConfig {
     /// Immutable release version of the complete tools drive.
     pub tools_drive_version: String,
+    /// Registry source resolved for a registry-backed tools drive. Retained with
+    /// paused state so resume does not fall back to this host's default source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_drive_source: Option<ToolsDriveSource>,
     /// Optional parent directory for this sandbox's runtime working directory.
     /// This is a host-side directory containing VMM sockets/symlinks/logs and
     /// OverlayBD writable upper layer files; it is unrelated to the guest default workdir.
@@ -83,6 +87,7 @@ impl SandboxCommonConfig {
     pub fn new(tools_drive_version: String) -> Self {
         Self {
             tools_drive_version,
+            tools_drive_source: None,
             work_base_dir: None,
             serial_output_base_dir: None,
             envd_version: EnvdConfig::default().version,
@@ -265,6 +270,7 @@ impl SandboxCommonConfig {
         let env_vars = build_context.env_vars.clone();
         Ok(Self {
             tools_drive_version: tools_drive_version.clone(),
+            tools_drive_source: snapshot.config.runtime_versions.tools_drive_source.clone(),
             envd_version: snapshot.config.runtime_versions.envd_version.clone(),
             env_vars: (!env_vars.is_empty()).then_some(env_vars),
             default_workdir: Some(build_context.workdir.clone()),

@@ -24,7 +24,13 @@ pub async fn ensure_provisioning(config: &AppConfig) -> Result<()> {
     packages::ensure()?;
     ensure_dependencies(config).await?;
     crate::deps::write_generated_overlaybd_global_configs(config, None)?;
-    crate::sandbox::resolve_tools_image(config, config.resolved_tools_version()).await?;
+    crate::sandbox::resolve_tools_image(
+        config,
+        config.resolved_tools_version(),
+        None,
+        crate::deps::ToolsDriveMode::Fresh,
+    )
+    .await?;
     Ok(())
 }
 

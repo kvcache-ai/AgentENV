@@ -534,6 +534,7 @@ impl SandboxBackend for FirecrackerSandbox {
             runtime_artifacts: RuntimeArtifactSet::from_overlaybd_image_configs(
                 self.runtime_image_config_paths(),
             ),
+            tools_drive_source: self.launch.common().sandbox.tools_drive_source.clone(),
         }
     }
 
@@ -861,8 +862,15 @@ impl FirecrackerSandbox {
     }
 
     async fn prepare_tools_drive(&mut self) -> Result<()> {
-        let version = &self.launch.common().sandbox.tools_drive_version;
-        self.resources.prepare_tools_drive(version).await
+        let (common, mode) = match &mut self.launch {
+            LaunchMode::Fresh(config) => (&mut config.common, crate::deps::ToolsDriveMode::Fresh),
+            LaunchMode::Snapshot(config) | LaunchMode::Paused(config) => {
+                (&mut config.common, crate::deps::ToolsDriveMode::Restore)
+            }
+        };
+        self.resources
+            .prepare_tools_drive(&mut common.sandbox, mode)
+            .await
     }
 
     /// Wait for the sandbox to be fully ready.

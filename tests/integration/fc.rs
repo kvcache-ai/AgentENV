@@ -194,7 +194,7 @@ async fn microvm_lifecycle_and_snapshot_preserve_disk_state() -> Result<()> {
 
 async fn serve_tools_rootfs(
     rootfs: &Path,
-) -> Result<(String, tokio::task::JoinHandle<std::io::Result<()>>)> {
+) -> Result<(String, String, tokio::task::JoinHandle<std::io::Result<()>>)> {
     use axum::{extract::Path as RoutePath, routing::get, Router};
     use bytes::Bytes;
     use serde_json::json;
@@ -221,6 +221,7 @@ async fn serve_tools_rootfs(
         "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": layer_digest, "size": layer.len()}]
     }))?);
     let manifest_digest = digest(&manifest);
+    let response_digest = manifest_digest.clone();
     let blobs = Arc::new(std::collections::HashMap::from([
         (layer_digest, Bytes::from(layer)),
         (config_digest, Bytes::from(config)),
@@ -231,7 +232,7 @@ async fn serve_tools_rootfs(
             "/v2/tools/manifests/{reference}",
             get(move || {
                 let body = manifest.clone();
-                let digest = manifest_digest.clone();
+                let digest = response_digest.clone();
                 async move {
                     (
                         [
@@ -258,7 +259,7 @@ async fn serve_tools_rootfs(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let registry = listener.local_addr()?.to_string();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    Ok((registry, server))
+    Ok((registry, manifest_digest, server))
 }
 
 #[tokio::test]
@@ -322,7 +323,7 @@ async fn oci_tools_share_a_readonly_device_across_concurrent_launches() -> Resul
         global.deps_path.join("overlaybd"),
         setup.deps_path.join("overlaybd"),
     )?;
-    let (registry, server) = serve_tools_rootfs(&rootfs).await?;
+    let (registry, manifest_digest, server) = serve_tools_rootfs(&rootfs).await?;
     setup.tools.url = Some(format!("{registry}/tools:{{version}}"));
     let prepared = async {
         fs::write(
@@ -345,6 +346,10 @@ async fn oci_tools_share_a_readonly_device_across_concurrent_launches() -> Resul
 
     let mut config = common::default_sandbox_config()?;
     config.common.sandbox.tools_drive_version = version.clone();
+    config.common.sandbox.tools_drive_source = Some(agentenv::snapshot::ToolsDriveSource {
+        image_ref: format!("{registry}/tools:{version}"),
+        manifest_digest: Some(manifest_digest),
+    });
     let mut first =
         FirecrackerSandbox::new(config.clone(), agentenv::types::SandboxId::new(), None)?;
     let mut second = FirecrackerSandbox::new(config, agentenv::types::SandboxId::new(), None)?;

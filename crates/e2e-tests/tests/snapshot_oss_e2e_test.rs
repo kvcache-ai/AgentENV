@@ -37,6 +37,7 @@ fn test_runtime_versions() -> SnapshotRuntimeVersions {
         vmm_version: "fc".to_string(),
         envd_version: "envd".to_string(),
         tools_drive_version: "0.1.0".to_string(),
+        tools_drive_source: None,
     }
 }
 

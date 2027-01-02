@@ -186,9 +186,14 @@ where
             let startup =
                 guest::prepare_startup(plan.startup.clone(), plan.override_startup, &build_context);
             guest::run_startup_commands(&sandbox, startup.as_ref(), &plan.logger).await?;
-            let runtime_versions =
-                crate::sandbox::probe_runtime_versions(&sandbox, vmm_binary, tools_drive_version)
-                    .await?;
+            let tools_drive_source = SandboxBackend::runtime_info(&sandbox).tools_drive_source;
+            let runtime_versions = crate::sandbox::probe_runtime_versions(
+                &sandbox,
+                vmm_binary,
+                tools_drive_version,
+                tools_drive_source,
+            )
+            .await?;
 
             info!("capturing template snapshot");
             let snapshot = sandbox
