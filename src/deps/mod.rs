@@ -433,6 +433,8 @@ enum ToolsDriveOrigin {
         image_ref: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         manifest_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        aliases: Vec<String>,
     },
     Local,
 }
@@ -442,6 +444,7 @@ impl ToolsDriveOrigin {
         Self::Oci {
             image_ref: source.image_ref,
             manifest_digest: source.manifest_digest,
+            aliases: Vec::new(),
         }
     }
 
@@ -450,6 +453,7 @@ impl ToolsDriveOrigin {
             Self::Oci {
                 image_ref,
                 manifest_digest,
+                ..
             } => Some(ToolsDriveSource {
                 image_ref,
                 manifest_digest,
@@ -578,6 +582,7 @@ where
                 Some(ToolsDriveOrigin::Oci {
                     image_ref,
                     manifest_digest,
+                    ..
                 }) => Some(ToolsDriveSource {
                     image_ref: image_ref.clone(),
                     manifest_digest: manifest_digest.clone(),
@@ -586,7 +591,7 @@ where
             };
             match cached_origin.as_ref() {
                 Some(ToolsDriveOrigin::Oci { .. }) => {
-                    verify_cached_tools_drive_source(version, cached_oci.as_ref(), recorded)?;
+                    verify_cached_tools_drive_source(version, cached_origin.as_ref(), recorded)?;
                 }
                 Some(ToolsDriveOrigin::Local) => bail!(
                     "cached tools drive version '{version}' was imported from local tools.drive_path, but the snapshot records OCI source '{}'; refusing to reuse the local drive",
@@ -595,7 +600,12 @@ where
                 None => {}
             }
             let source = if recorded.manifest_digest.is_none() {
-                cached_oci.unwrap_or_else(|| recorded.clone())
+                cached_oci
+                    .map(|cached| ToolsDriveSource {
+                        image_ref: recorded.image_ref.clone(),
+                        manifest_digest: cached.manifest_digest,
+                    })
+                    .unwrap_or_else(|| recorded.clone())
             } else {
                 recorded.clone()
             };
@@ -673,6 +683,7 @@ where
             Some(ToolsDriveOrigin::Oci {
                 image_ref: cached_ref,
                 manifest_digest,
+                aliases,
             }) => {
                 let Some(expected) = manifest_digest.as_deref() else {
                     bail!(
@@ -681,7 +692,19 @@ where
                 };
                 match resolved_source.manifest_digest.as_deref() {
                     Some(actual) if actual == expected => {
-                        let origin = ToolsDriveOrigin::from_source(source.clone());
+                        let mut next_aliases: Vec<String> = aliases
+                            .iter()
+                            .filter(|alias| *alias != &source.image_ref)
+                            .cloned()
+                            .collect();
+                        if cached_ref != &source.image_ref && !next_aliases.contains(cached_ref) {
+                            next_aliases.push(cached_ref.clone());
+                        }
+                        let origin = ToolsDriveOrigin::Oci {
+                            image_ref: source.image_ref.clone(),
+                            manifest_digest: source.manifest_digest.clone(),
+                            aliases: next_aliases,
+                        };
                         let tools_dir_owned = tools_dir.to_path_buf();
                         let _guard = tokio::task::spawn_blocking(
                             move || -> Result<tokio::sync::OwnedMutexGuard<()>> {
@@ -793,14 +816,19 @@ fn write_tools_drive_source(tools_dir: &Path, source: &ToolsDriveSource) -> Resu
 
 fn verify_cached_tools_drive_source(
     version: &str,
-    cached: Option<&ToolsDriveSource>,
+    cached_origin: Option<&ToolsDriveOrigin>,
     recorded: &ToolsDriveSource,
 ) -> Result<()> {
-    let Some(cached) = cached else {
+    let Some(ToolsDriveOrigin::Oci {
+        image_ref,
+        manifest_digest,
+        aliases,
+    }) = cached_origin
+    else {
         return Ok(());
     };
     if let Some(expected) = recorded.manifest_digest.as_deref() {
-        match cached.manifest_digest.as_deref() {
+        match manifest_digest.as_deref() {
             Some(actual) if actual == expected => return Ok(()),
             Some(actual) => bail!(
                 "cached tools drive version '{version}' has manifest digest {actual}, but the snapshot records {expected} from '{}'; refusing to reuse the cached drive",
@@ -812,12 +840,12 @@ fn verify_cached_tools_drive_source(
             ),
         }
     }
-    if cached.image_ref == recorded.image_ref {
+    if image_ref == &recorded.image_ref || aliases.contains(&recorded.image_ref) {
         Ok(())
     } else {
         bail!(
             "cached tools drive version '{version}' was recorded from '{}', but the snapshot records '{}'; refusing to reuse the cached drive",
-            cached.image_ref,
+            image_ref,
             recorded.image_ref
         );
     }
@@ -992,11 +1020,19 @@ fn install_explicit_tools_drive(source: &Path, destination: &Path, version: &str
         .parent()
         .context("resolved tools drive path has no parent")?;
     if !destination.exists() && file_exists_nonempty(&destination.with_file_name("image.json")) {
-        if let Some(ToolsDriveOrigin::Oci { image_ref, .. }) = read_tools_drive_origin(parent)? {
-            bail!(
+        match read_tools_drive_origin(parent)? {
+            Some(ToolsDriveOrigin::Oci { image_ref, .. }) => bail!(
                 "cached tools drive version '{version}' is image-backed from OCI source '{image_ref}'; refusing to replace it with local tools.drive_path {}",
                 source.display()
-            );
+            ),
+            Some(ToolsDriveOrigin::Local) => bail!(
+                "cached tools drive version '{version}' has an existing image cache while its origin is local; refusing to replace it with local tools.drive_path {}",
+                source.display()
+            ),
+            None => bail!(
+                "cached tools drive version '{version}' has an existing legacy image.json; refusing to replace it with local tools.drive_path {}",
+                source.display()
+            ),
         }
     }
     if destination.exists() {
@@ -2081,6 +2117,7 @@ mod tests {
             Some(super::ToolsDriveOrigin::Oci {
                 image_ref: recorded.image_ref.clone(),
                 manifest_digest: recorded.manifest_digest.clone(),
+                aliases: Vec::new(),
             })
         );
 
@@ -2117,7 +2154,8 @@ mod tests {
             super::read_tools_drive_origin(&tools_dir)?,
             Some(super::ToolsDriveOrigin::Oci {
                 image_ref: expected_ref_same,
-                manifest_digest: Some(digest_a),
+                manifest_digest: Some(digest_a.clone()),
+                aliases: vec![recorded.image_ref.clone()],
             })
         );
         let reused =
@@ -2125,6 +2163,28 @@ mod tests {
         assert_eq!(reused.tools_drive_source, Some(expected_source));
         assert_eq!(
             reused.image_config_path.as_deref(),
+            Some(image_path.as_path())
+        );
+        let digestless_a = ToolsDriveSource {
+            image_ref: recorded.image_ref.clone(),
+            manifest_digest: None,
+        };
+        let restored_a = super::prepare_tools_image(
+            &config,
+            "0.1.0",
+            Some(&digestless_a),
+            fail_tools_resolution,
+        )
+        .await?;
+        assert_eq!(
+            restored_a.tools_drive_source,
+            Some(ToolsDriveSource {
+                image_ref: recorded.image_ref,
+                manifest_digest: Some(digest_a),
+            })
+        );
+        assert_eq!(
+            restored_a.image_config_path.as_deref(),
             Some(image_path.as_path())
         );
         Ok(())
@@ -2148,6 +2208,7 @@ mod tests {
             &super::ToolsDriveOrigin::Oci {
                 image_ref: "ghcr.io/registry-a/tools:0.1.0".to_string(),
                 manifest_digest: Some(digest_a.clone()),
+                aliases: Vec::new(),
             },
         )?;
         config.tools.url = Some("ghcr.io/registry-b/tools:{version}".to_string());
@@ -2183,6 +2244,7 @@ mod tests {
             Some(super::ToolsDriveOrigin::Oci {
                 image_ref: "ghcr.io/registry-a/tools:0.1.0".to_string(),
                 manifest_digest: Some(digest_a),
+                aliases: Vec::new(),
             })
         );
         Ok(())
@@ -2377,6 +2439,7 @@ mod tests {
             &super::ToolsDriveOrigin::Oci {
                 image_ref: "ghcr.io/registry-a/tools:0.1.0".to_string(),
                 manifest_digest: Some(digest_a.clone()),
+                aliases: Vec::new(),
             },
         )?;
 
@@ -2391,8 +2454,39 @@ mod tests {
             Some(super::ToolsDriveOrigin::Oci {
                 image_ref: "ghcr.io/registry-a/tools:0.1.0".to_string(),
                 manifest_digest: Some(digest_a),
+                aliases: Vec::new(),
             })
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_drive_path_rejects_legacy_image_cache_before_mutation() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local_tools = temp.path().join("local-tools.ext4");
+        std::fs::write(&local_tools, b"local tools")?;
+        let mut config = AppConfig {
+            deps_path: temp.path().join("deps"),
+            ..AppConfig::default()
+        };
+        config.tools.drive_path = Some(local_tools);
+        config.tools.version = Some("0.1.0".to_string());
+        let tools_path = config.resolved_tools_drive_path_for_version("0.1.0")?;
+        let tools_dir = tools_path.parent().expect("tools directory").to_path_buf();
+        let image_path = tools_path.with_file_name("image.json");
+        std::fs::create_dir_all(&tools_dir)?;
+        std::fs::write(&image_path, b"legacy image")?;
+
+        let error = super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution)
+            .await
+            .expect_err("legacy image cache must not be overwritten by local drive");
+        assert!(
+            format!("{error:#}").contains("legacy image.json"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&image_path)?, b"legacy image");
+        assert!(!tools_path.exists());
+        assert_eq!(super::read_tools_drive_origin(&tools_dir)?, None);
         Ok(())
     }
 
