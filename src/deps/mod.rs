@@ -502,7 +502,7 @@ where
     let lock = PREPARATIONS.entry(tools_path.clone()).or_default().clone();
     // Own the guard and move it into the blocking installation so cancelling
     // this future cannot release the lock while a download or publish runs.
-    let guard = lock.lock_owned().await;
+    let mut guard = lock.lock_owned().await;
     let image_path = tools_path.with_file_name("image.json");
     let tools_dir_owned = tools_dir.to_path_buf();
     let tools_path_owned = tools_path.clone();
@@ -534,6 +534,14 @@ where
             }
         }
     };
+
+    let fresh_mismatch = recorded_source.is_none()
+        && (cached_ext4 || cached_image)
+        && match cached_origin.as_ref() {
+            Some(ToolsDriveOrigin::Oci { image_ref, .. }) => image_ref != &request.image_ref,
+            Some(ToolsDriveOrigin::Local) => true,
+            None => false,
+        };
 
     if let Some(recorded) = recorded_source {
         if cached_ext4 || cached_image {
@@ -600,13 +608,6 @@ where
                     tools_drive_source: cached_origin.and_then(ToolsDriveOrigin::into_source),
                 });
             }
-        } else {
-            // The cache belongs to another origin. Remove both cache-hit paths
-            // and the old origin before resolving the configured source, so a
-            // failed replacement cannot be mistaken for the new provenance.
-            remove_file_if_exists_async(&tools_path).await?;
-            remove_file_if_exists_async(&image_path).await?;
-            remove_file_if_exists_async(&tools_drive_source_path(tools_dir)).await?;
         }
     }
 
@@ -617,9 +618,68 @@ where
     }
     let resolved_source = resolved.source;
     let source = ToolsDriveSource {
-        image_ref: requested_ref,
+        image_ref: requested_ref.clone(),
         manifest_digest: resolved_source.manifest_digest.clone(),
     };
+    if fresh_mismatch {
+        match cached_origin.as_ref() {
+            Some(ToolsDriveOrigin::Local) => {
+                // The configured source resolved successfully. Now invalidate
+                // the local cache while the owned guard stays with the blocking
+                // job, then publish the replacement as an empty-cache install.
+                let tools_path_owned = tools_path.clone();
+                let image_path_owned = image_path.clone();
+                let tools_dir_owned = tools_dir.to_path_buf();
+                guard = tokio::task::spawn_blocking(
+                    move || -> Result<tokio::sync::OwnedMutexGuard<()>> {
+                        remove_file_if_exists(&tools_path_owned)?;
+                        remove_file_if_exists(&image_path_owned)?;
+                        clear_tools_drive_source(&tools_dir_owned)?;
+                        Ok(guard)
+                    },
+                )
+                .await
+                .context("join tools cache invalidation")??;
+            }
+            Some(ToolsDriveOrigin::Oci {
+                image_ref: cached_ref,
+                manifest_digest,
+            }) => {
+                let Some(expected) = manifest_digest.as_deref() else {
+                    bail!(
+                        "cached tools drive version '{version}' from '{cached_ref}' has no manifest digest to compare with configured source '{requested_ref}'"
+                    );
+                };
+                match resolved_source.manifest_digest.as_deref() {
+                    Some(actual) if actual == expected => {
+                        let origin = ToolsDriveOrigin::from_source(source.clone());
+                        let tools_dir_owned = tools_dir.to_path_buf();
+                        let _guard = tokio::task::spawn_blocking(
+                            move || -> Result<tokio::sync::OwnedMutexGuard<()>> {
+                                write_tools_drive_origin(&tools_dir_owned, &origin)?;
+                                Ok(guard)
+                            },
+                        )
+                        .await
+                        .context("join tools origin update")??;
+                        let image_config_path =
+                            (!cached_ext4 && cached_image).then_some(image_path.clone());
+                        return Ok(PreparedToolsImage {
+                            image_config_path,
+                            tools_drive_source: Some(source),
+                        });
+                    }
+                    Some(actual) => bail!(
+                        "cached tools drive version '{version}' was recorded from '{cached_ref}' at manifest digest {expected}, but configured source '{requested_ref}' resolves to digest {actual}; versions are immutable; refusing to replace the cached drive"
+                    ),
+                    None => bail!(
+                        "configured tools drive source '{requested_ref}' resolved without a manifest digest; cannot compare with cached version '{version}' from '{cached_ref}'"
+                    ),
+                }
+            }
+            None => {}
+        }
+    }
     if let Some(resolved_image) = resolved.overlaybd_config_path {
         let destination = image_path.clone();
         let drive_source = source.clone();
@@ -655,14 +715,6 @@ fn tools_drive_source_path(tools_dir: &Path) -> PathBuf {
 
 fn remove_file_if_exists(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("remove stale {}", path.display())),
-    }
-}
-
-async fn remove_file_if_exists_async(path: &Path) -> Result<()> {
-    match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("remove stale {}", path.display())),
@@ -1932,7 +1984,7 @@ mod tests {
         };
         let resolved_a = ToolsDriveSource {
             image_ref: format!("ghcr.io/registry-a/tools@{digest_a}"),
-            manifest_digest: Some(digest_a),
+            manifest_digest: Some(digest_a.clone()),
         };
         let fixture_a = write_tools_image_fixture(temp.path());
         let prepared_a =
@@ -1948,7 +2000,17 @@ mod tests {
                 }
             })
             .await?;
-        assert_eq!(prepared_a.tools_drive_source, Some(recorded));
+        assert_eq!(prepared_a.tools_drive_source, Some(recorded.clone()));
+        let image_path = prepared_a
+            .image_config_path
+            .clone()
+            .expect("prepared image path");
+        let image_bytes = std::fs::read(&image_path)?;
+        let tools_dir = config
+            .resolved_tools_drive_path_for_version("0.1.0")?
+            .parent()
+            .expect("tools directory")
+            .to_path_buf();
 
         config.tools.url = Some("ghcr.io/registry-b/tools:{version}".to_string());
         let digest_b = format!("sha256:{}", "b".repeat(64));
@@ -1959,7 +2021,7 @@ mod tests {
         let fixture_b = write_tools_image_fixture(temp.path());
         let expected_ref = "ghcr.io/registry-b/tools:0.1.0".to_string();
         let expected_ref_for_closure = expected_ref.clone();
-        let prepared_b = super::prepare_tools_image(&config, "0.1.0", None, move |request| {
+        let error = super::prepare_tools_image(&config, "0.1.0", None, move |request| {
             let fixture = fixture_b.clone();
             let source = resolved_b.clone();
             async move {
@@ -1971,33 +2033,69 @@ mod tests {
                 })
             }
         })
-        .await?;
-        let expected_source = ToolsDriveSource {
-            image_ref: expected_ref.clone(),
-            manifest_digest: Some(digest_b.clone()),
-        };
-        assert_eq!(prepared_b.tools_drive_source, Some(expected_source.clone()));
-        let tools_dir = config
-            .resolved_tools_drive_path_for_version("0.1.0")?
-            .parent()
-            .expect("tools directory")
-            .to_path_buf();
+        .await
+        .expect_err("conflicting content under the same version must not replace the cache");
+        assert!(
+            format!("{error:#}").contains("versions are immutable"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&image_path)?, image_bytes);
         assert_eq!(
             super::read_tools_drive_origin(&tools_dir)?,
             Some(super::ToolsDriveOrigin::Oci {
-                image_ref: expected_ref,
-                manifest_digest: Some(digest_b),
+                image_ref: recorded.image_ref.clone(),
+                manifest_digest: recorded.manifest_digest.clone(),
             })
         );
 
+        let resolved_same = ToolsDriveSource {
+            image_ref: format!("ghcr.io/registry-b/tools@{digest_a}"),
+            manifest_digest: Some(digest_a.clone()),
+        };
+        let fixture_same = write_tools_image_fixture(temp.path());
+        let expected_ref_same = "ghcr.io/registry-b/tools:0.1.0".to_string();
+        let expected_ref_same_for_closure = expected_ref_same.clone();
+        let prepared_b = super::prepare_tools_image(&config, "0.1.0", None, move |request| {
+            let fixture = fixture_same.clone();
+            let source = resolved_same.clone();
+            async move {
+                assert_eq!(request.image_ref, expected_ref_same_for_closure);
+                Ok::<_, anyhow::Error>(super::ResolvedToolsImage {
+                    overlaybd_config_path: Some(fixture),
+                    source,
+                })
+            }
+        })
+        .await?;
+        let expected_source = ToolsDriveSource {
+            image_ref: expected_ref_same.clone(),
+            manifest_digest: Some(digest_a.clone()),
+        };
+        assert_eq!(prepared_b.tools_drive_source, Some(expected_source.clone()));
+        assert_eq!(
+            prepared_b.image_config_path.as_deref(),
+            Some(image_path.as_path())
+        );
+        assert_eq!(std::fs::read(&image_path)?, image_bytes);
+        assert_eq!(
+            super::read_tools_drive_origin(&tools_dir)?,
+            Some(super::ToolsDriveOrigin::Oci {
+                image_ref: expected_ref_same,
+                manifest_digest: Some(digest_a),
+            })
+        );
         let reused =
             super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution).await?;
         assert_eq!(reused.tools_drive_source, Some(expected_source));
+        assert_eq!(
+            reused.image_config_path.as_deref(),
+            Some(image_path.as_path())
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn fresh_launch_replaces_other_registry_ext4_cache_with_configured_image(
+    async fn fresh_launch_conflicting_tracked_ext4_cache_is_rejected_without_mutation(
     ) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let mut config = AppConfig {
@@ -2013,7 +2111,7 @@ mod tests {
             &tools_dir,
             &super::ToolsDriveOrigin::Oci {
                 image_ref: "ghcr.io/registry-a/tools:0.1.0".to_string(),
-                manifest_digest: Some(digest_a),
+                manifest_digest: Some(digest_a.clone()),
             },
         )?;
         config.tools.url = Some("ghcr.io/registry-b/tools:{version}".to_string());
@@ -2025,7 +2123,7 @@ mod tests {
         let fixture_b = write_tools_image_fixture(temp.path());
         let expected_ref = "ghcr.io/registry-b/tools:0.1.0".to_string();
         let expected_ref_for_closure = expected_ref.clone();
-        let prepared = super::prepare_tools_image(&config, "0.1.0", None, move |request| {
+        let error = super::prepare_tools_image(&config, "0.1.0", None, move |request| {
             let fixture = fixture_b.clone();
             let source = resolved_b.clone();
             async move {
@@ -2036,27 +2134,19 @@ mod tests {
                 })
             }
         })
-        .await?;
-        assert_eq!(
-            prepared.tools_drive_source,
-            Some(ToolsDriveSource {
-                image_ref: expected_ref.clone(),
-                manifest_digest: Some(digest_b.clone()),
-            })
-        );
-        assert!(prepared
-            .image_config_path
-            .as_ref()
-            .is_some_and(|path| path.is_file()));
+        .await
+        .expect_err("conflicting tracked ext4 cache must not be replaced");
         assert!(
-            !tools_path.exists(),
-            "stale ext4 from another registry must be removed"
+            format!("{error:#}").contains("versions are immutable"),
+            "{error:#}"
         );
+        assert_eq!(std::fs::read(&tools_path)?, b"registry a ext4");
+        assert!(!tools_path.with_file_name("image.json").exists());
         assert_eq!(
             super::read_tools_drive_origin(&tools_dir)?,
             Some(super::ToolsDriveOrigin::Oci {
-                image_ref: expected_ref,
-                manifest_digest: Some(digest_b),
+                image_ref: "ghcr.io/registry-a/tools:0.1.0".to_string(),
+                manifest_digest: Some(digest_a),
             })
         );
         Ok(())
@@ -2125,60 +2215,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_replacement_after_origin_publish_does_not_reuse_old_cache() -> anyhow::Result<()>
-    {
+    async fn failed_replacement_after_local_cache_invalidation_does_not_reuse_old_cache(
+    ) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
+        let local_tools = temp.path().join("local-tools.ext4");
+        std::fs::write(&local_tools, b"local tools")?;
         let mut config = AppConfig {
             deps_path: temp.path().join("deps"),
             ..AppConfig::default()
         };
+        config.tools.drive_path = Some(local_tools);
+        config.tools.version = Some("0.1.0".to_string());
+        let prepared_local =
+            super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution).await?;
+        assert!(prepared_local.tools_drive_source.is_none());
         let tools_path = config.resolved_tools_drive_path_for_version("0.1.0")?;
         let tools_dir = tools_path.parent().expect("tools directory").to_path_buf();
-        std::fs::create_dir_all(&tools_dir)?;
-        std::fs::write(&tools_path, b"registry a ext4")?;
-        let digest_a = format!("sha256:{}", "a".repeat(64));
-        super::write_tools_drive_origin(
-            &tools_dir,
-            &super::ToolsDriveOrigin::Oci {
-                image_ref: "ghcr.io/registry-a/tools:0.1.0".to_string(),
-                manifest_digest: Some(digest_a),
-            },
-        )?;
+        let image_path = tools_path.with_file_name("image.json");
+        assert!(tools_path.is_file());
+
+        config.tools.drive_path = None;
         config.tools.url = Some("ghcr.io/registry-b/tools:{version}".to_string());
         let digest_b = format!("sha256:{}", "b".repeat(64));
         let resolved_b = ToolsDriveSource {
             image_ref: format!("ghcr.io/registry-b/tools@{digest_b}"),
-            manifest_digest: Some(digest_b.clone()),
+            manifest_digest: Some(digest_b),
         };
-        let fixture_b = write_tools_image_fixture(temp.path());
-        let image_path = tools_path.with_file_name("image.json");
-        let image_path_for_closure = image_path.clone();
-        let error = super::prepare_tools_image(&config, "0.1.0", None, move |_request| {
-            let fixture = fixture_b.clone();
+        let missing_image = temp.path().join("missing-image.json");
+        let error = super::prepare_tools_image(&config, "0.1.0", None, move |request| {
             let source = resolved_b.clone();
-            let image_path = image_path_for_closure.clone();
+            let missing = missing_image.clone();
             async move {
-                std::fs::create_dir(&image_path).expect("block image config publish");
+                assert_eq!(request.image_ref, "ghcr.io/registry-b/tools:0.1.0");
                 Ok::<_, anyhow::Error>(super::ResolvedToolsImage {
-                    overlaybd_config_path: Some(fixture),
+                    overlaybd_config_path: Some(missing),
                     source,
                 })
             }
         })
         .await
-        .expect_err("image publish failure after origin switch must fail");
-        assert!(
-            format!("{error:#}").contains("cache tools image config"),
-            "{error:#}"
-        );
+        .expect_err("missing replacement image must fail after invalidating local cache");
+        assert!(!error.to_string().is_empty());
         assert!(!tools_path.exists());
-        assert_eq!(
-            super::read_tools_drive_origin(&tools_dir)?,
-            Some(super::ToolsDriveOrigin::Oci {
-                image_ref: "ghcr.io/registry-b/tools:0.1.0".to_string(),
-                manifest_digest: Some(digest_b),
-            })
-        );
+        assert!(!image_path.exists());
+        assert_eq!(super::read_tools_drive_origin(&tools_dir)?, None);
 
         let retry = super::prepare_tools_image(&config, "0.1.0", None, fail_tools_resolution)
             .await
@@ -2187,7 +2267,6 @@ mod tests {
             retry.to_string().contains("unexpected tools resolution"),
             "{retry:#}"
         );
-        std::fs::remove_dir(&image_path)?;
         Ok(())
     }
 

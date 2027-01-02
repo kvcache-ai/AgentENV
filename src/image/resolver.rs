@@ -292,15 +292,6 @@ impl ImageResolver {
                     ),
                 });
             }
-            if let Some((_, reference_digest)) = image_ref.rsplit_once('@') {
-                if reference_digest != digest {
-                    return Err(ImageError::InvalidReference {
-                        reason: format!(
-                            "recorded tools drive reference '{image_ref}' pins {reference_digest}, but the recorded manifest digest is {digest}"
-                        ),
-                    });
-                }
-            }
         }
         Ok(())
     }
@@ -1733,10 +1724,6 @@ mod tests {
                 image_ref: "ghcr.io/example/tools:0.1.0".into(),
                 manifest_digest: Some("sha512:abc".into()),
             },
-            agentenv_domain::ToolsDriveSource {
-                image_ref: format!("ghcr.io/example/tools@sha256:{}", "b".repeat(64)),
-                manifest_digest: Some(format!("sha256:{}", "a".repeat(64))),
-            },
         ];
 
         for source in sources {
@@ -1786,6 +1773,70 @@ mod tests {
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(calls.contains("manifest get"), "{calls}");
         assert!(!calls.contains("blob get"), "{calls}");
+    }
+
+    #[tokio::test]
+    async fn recorded_tools_index_digest_passes_selected_manifest_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let log = temp.path().join("regctl-index.log");
+        let script = temp.path().join("fake-regctl-index");
+        let index_digest = format!("sha256:{}", "a".repeat(64));
+        let config_body = r#"{"architecture":"test","os":"linux","config":{}}"#;
+        let config_digest = crate::digest::sha256_digest(config_body.as_bytes());
+        let layer_digest = format!("sha256:{}", "2".repeat(64));
+        let child_manifest = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{config_digest}","size":{}}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{layer_digest}","size":3}}]}}"#,
+            config_body.len()
+        );
+        let child_digest = crate::digest::sha256_digest(child_manifest.as_bytes());
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        let index_body = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{child_digest}","size":{},"platform":{{"architecture":"{arch}","os":"linux"}}}}]}}"#,
+            child_manifest.len()
+        );
+        let script_body = r#"#!/bin/sh
+printf '%s\n' "$*" >> '__LOG__'
+case "$*" in
+  *"manifest get"*)
+    case "$*" in
+      *'__INDEX__'*) printf '%s' '__INDEX_BODY__' ;;
+      *) printf '%s' '__CHILD__' ;;
+    esac
+    ;;
+  *"blob get"*) printf '%s' '__CONFIG__' ;;
+  *) exit 1 ;;
+esac
+"#
+        .replace("__LOG__", &log.display().to_string())
+        .replace("__INDEX__", &index_digest)
+        .replace("__INDEX_BODY__", &index_body)
+        .replace("__CHILD__", &child_manifest)
+        .replace("__CONFIG__", config_body);
+        std::fs::write(&script, script_body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut resolver = test_resolver_with_search(&temp, vec![]);
+        resolver.regctl_binary = script;
+        let source = agentenv_domain::ToolsDriveSource {
+            image_ref: format!("ghcr.io/example/tools@{index_digest}"),
+            manifest_digest: Some(child_digest.clone()),
+        };
+
+        let resolved = resolver
+            .resolve_recorded_tools(&source)
+            .await
+            .expect("index digest source should match the selected manifest");
+        assert!(resolved.image.is_none());
+        assert_eq!(
+            resolved.source.manifest_digest.as_deref(),
+            Some(child_digest.as_str())
+        );
     }
 
     #[tokio::test]
